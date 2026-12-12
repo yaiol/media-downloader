@@ -145,6 +145,8 @@ Each tool is installed from its own project's releases, checked against the chec
 
 ## License
 
+Released under the [MIT License](LICENSE).
+
 The app downloads [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org) and [Deno](https://deno.com) as separate executables from their own projects; they are not part of this repository or of the installer and keep their own licences.
 
 <div align="center">
