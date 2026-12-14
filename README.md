@@ -76,7 +76,7 @@ Nothing has to be set up first. The app installs yt-dlp, [ffmpeg](https://ffmpeg
 
 ## Features
 
-- **A batch from the clipboard** - copy one link or twenty and press +; text around the links is ignored.
+- **A batch from the clipboard** - copy one link or twenty and press +; text around the links is ignored. Or drag a link from your browser onto the window.
 - **Playlists and albums, one row per item** - remove what you do not want before downloading; one failure does not stop the rest.
 - **Video presets** - a picture height limit and a file type (MP4, MKV, WebM), or the best the site has in whatever file holds it.
 - **Audio presets** - MP3, M4A, Opus, or the sound exactly as the site stores it, with no conversion.
