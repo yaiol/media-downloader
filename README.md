@@ -114,7 +114,7 @@ cd app && dx bundle --desktop --release --package-types nsis    # Windows instal
 
 ## Architecture
 
-A Cargo workspace of two crates: the **engine** (everything that is not the window - installing and updating the tools, the presets, the destinations, looking a link up, the download queue and the player, with no UI dependency) and the **app** (the Dioxus desktop shell, which polls the engine every 200 ms; the engine never calls back into the window).
+A Cargo workspace of two crates: the **engine** (everything that is not the window - installing and updating the tools, the presets, the destinations, looking a link up, the download queue, the local relay that holds the downloads to the speed limit, and the player, with no UI dependency) and the **app** (the Dioxus desktop shell, which polls the engine every 200 ms; the engine never calls back into the window).
 
 | Layer | Technology |
 |-------|-----------|
