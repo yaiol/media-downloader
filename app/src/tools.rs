@@ -42,6 +42,10 @@ pub static RUNNER: LazyLock<Runner> = LazyLock::new(|| {
         YTDLP.update(&dir)
     }));
     refresh_tools(&runner);
+    // The browser extension that hands over fresh cookies when a site wants a sign-in; its file lives in the app's own folder.
+    if let Some(dir) = settings::app_dir() {
+        runner.set_cookie_link(engine::cookie_link::Link::start(dir.join("browser-cookies.txt")));
+    }
     runner
 });
 
@@ -107,10 +111,16 @@ pub fn install(tool: Tool) {
 #[derive(Clone, Copy, PartialEq)]
 pub struct RunState {
     pub statuses: Signal<HashMap<u64, JobStatus>>,
+    /// Bytes per second of all the downloads together; `None` while none runs.
+    pub speed: Signal<Option<u64>>,
+    /// The snail button is down: everything crawls. Not saved, so a forgotten one does not slow the next session.
+    pub snail: Signal<bool>,
     pub ytdlp: Signal<DownloadState>,
     pub ffmpeg: Signal<DownloadState>,
     pub deno: Signal<DownloadState>,
     pub ready: Signal<bool>,
+    /// The browser extension that hands over cookies: off, checking, on.
+    pub bridge: Signal<engine::cookie_link::Bridge>,
     /// The popup the user closed (a failure): it stays closed until an install starts again.
     pub dismissed: Signal<bool>,
 }
@@ -124,7 +134,10 @@ impl RunState {
         let deno = use_signal(|| DownloadState::Idle);
         let ready = use_signal(|| RUNNER.has_tools());
         let dismissed = use_signal(|| false);
-        let state = RunState { statuses, ytdlp, ffmpeg, deno, ready, dismissed };
+        let speed = use_signal(|| None);
+        let snail = use_signal(|| false);
+        let bridge = use_signal(|| engine::cookie_link::Bridge::Off);
+        let state = RunState { snail, speed, statuses, ytdlp, ffmpeg, deno, ready, bridge, dismissed };
         use_hook(|| {
             // Which versions are the latest. Asked on every machine: the app cannot keep its programs right without the
             // answer, so this is not the optional request the dev-machine switch exists to silence.
@@ -149,7 +162,7 @@ impl RunState {
     /// The window polls the runner and the installs; the engine never calls back into it. Only a CHANGED snapshot is written, so
     /// an idle queue does not re-render the list five times a second.
     async fn follow(self) {
-        let RunState { mut statuses, mut ytdlp, mut ffmpeg, mut deno, mut ready, mut dismissed } = self;
+        let RunState { snail: _, mut speed, mut statuses, mut ytdlp, mut ffmpeg, mut deno, mut ready, mut bridge, mut dismissed } = self;
         // A newer approved version is installed by itself, once per launch (the popup says "Updating").
         let (mut ytdlp_update_tried, mut ffmpeg_update_tried, mut deno_update_tried) = (false, false, false);
         loop {
@@ -157,6 +170,14 @@ impl RunState {
             let snap: HashMap<u64, JobStatus> = RUNNER.snapshot().into_iter().collect();
             if *statuses.peek() != snap {
                 statuses.set(snap);
+            }
+            let now = RUNNER.speed();
+            if *speed.peek() != now {
+                speed.set(now);
+            }
+            let there = RUNNER.bridge();
+            if *bridge.peek() != there {
+                bridge.set(there);
             }
             let (y, f, d) = (YTDLP.snapshot(), FFMPEG.snapshot(), DENO.snapshot());
             if (y.is_active() || f.is_active() || d.is_active()) && *dismissed.peek() {
@@ -433,7 +454,7 @@ pub fn ToolsSetting(lang: String) -> Element {
     let tools_label = t("lblStgTools");
 
     rsx! {
-        div { class: "uis-fld-labelled divider",
+        div { class: "uis-fld-labelled spaced",
             label { class: "uis-fld-labelled-label", "{tools_label}" }
             span {
                 "{y_line}"

@@ -1,9 +1,9 @@
-// twin: uis-stg-view.jsx jsx@b06f84b27fe4 rsx@4fcd9628a063
+// twin: uis-stg-view.jsx jsx@5d2c27d78529 rsx@790c390fa6bd
 //! UisStgView — twin of `uis-stg-view.jsx`: the full-window settings page. Same classes and
 //! element structure (rail + page, `.uis-tab-set.vertical`, `.uis-fld-labelled`, `.uis-opt-set`, `.uis-dlg-about`).
 //!
 //! Ported: frame, General (Language + Theme), About, app-supplied `tabs` (+ the page of the active
-//! one), `general_extra` / `about_extra`, the `stg-open` class on <html>.
+//! one), `general_extra` / `news` / `backup` / `about_extra`, the `stg-open` class on <html>.
 //! The page also owns the KEYBOARD as it owns the mouse: no app shortcut can act on the view it covers, focus is
 //! kept inside it, Tab cycles, Escape leaves (or closes a popup opened from a tab first). That logic is DOM and
 //! document-level, so it runs in the page, copied from the JSX's effect (`KEYS_JS`).
@@ -90,6 +90,12 @@ const ABOUT: &str = "about";
 pub fn UisStgView(
     app_name: String,
     app_version: String,
+    /// The About picture, as a page address. Empty = yaiol's logo.
+    #[props(default)]
+    logo: String,
+    /// The "by …" name of the About block. Empty = yaiol.
+    #[props(default)]
+    maker: String,
     lang: String,
     theme: String,
     on_set_lang: EventHandler<String>,
@@ -113,9 +119,19 @@ pub fn UisStgView(
     /// with no entry here falls back to `app_page` (supplied for the active tab only).
     #[props(default)]
     app_pages: Vec<(String, Element)>,
-    /// Fields rendered BELOW Language + Theme on the General tab (the news checkbox is one).
+    /// The app's own fields, BELOW Language + Theme on the General tab.
     #[props(default)]
     general_extra: Option<Element>,
+    /// "Show news from yaiol": whether it is ticked. None = no checkbox. The General tab's order is this page's and
+    /// no app's: Language, Theme, `general_extra`, news, `backup`.
+    #[props(default)]
+    news: Option<bool>,
+    /// Told the new state of the news checkbox.
+    #[props(default)]
+    on_set_news: Option<EventHandler<bool>>,
+    /// The app's Export / Import field, always the LAST block of the General tab.
+    #[props(default)]
+    backup: Option<Element>,
     /// Content rendered BELOW the About block.
     #[props(default)]
     about_extra: Option<Element>,
@@ -180,6 +196,10 @@ pub fn UisStgView(
     let btn_dark = t("btnStgGeneralThemeDark");
     let btn_light = t("btnStgGeneralThemeLight");
     let about_desc = t("msgStgAboutDesc");
+    let lbl_news = t("lblStgGeneralNews");
+
+    let logo = if logo.is_empty() { LOGO.clone() } else { logo };
+    let maker = if maker.is_empty() { "yaiol".to_owned() } else { maker };
 
     let tab_class = |key: &str| if active() == key { "uis-tab active" } else { "uis-tab" };
     let is_app_tab = app_tabs.iter().any(|t| t.key == active());
@@ -247,7 +267,7 @@ pub fn UisStgView(
                             }
                         }
                     }
-                    div { class: "uis-fld-labelled divider",
+                    div { class: "uis-fld-labelled spaced",
                         label { class: "uis-fld-labelled-label", "{lbl_theme}" }
                         div { class: "uis-opt-set",
                             button {
@@ -267,6 +287,26 @@ pub fn UisStgView(
                     if let Some(extra) = general_extra {
                         {extra}
                     }
+                    if let Some(on) = news {
+                        div { class: "uis-fld-labelled spaced",
+                            label { class: "uis-chk-lbl",
+                                input {
+                                    r#type: "checkbox",
+                                    class: "uis-chk-box",
+                                    checked: on,
+                                    onchange: move |e| {
+                                        if let Some(h) = on_set_news {
+                                            h.call(e.checked());
+                                        }
+                                    },
+                                }
+                                "{lbl_news}"
+                            }
+                        }
+                    }
+                    if let Some(field) = backup {
+                        {field}
+                    }
                 }
                 }
                 for (key, page) in app_pages.iter() {
@@ -284,9 +324,9 @@ pub fn UisStgView(
                 if visited().iter().any(|v| v == ABOUT) {
                 div { class: "uis-stg-page", hidden: active() != ABOUT,
                     div { class: "uis-dlg-about",
-                        img { class: "uis-dlg-about-logo", src: "{*LOGO}", alt: "yaiol" }
+                        img { class: "uis-dlg-about-logo", src: "{logo}", alt: "{maker}" }
                         div { class: "uis-dlg-about-text",
-                            div { class: "uis-dlg-about-id", "{app_name} " b { "v{app_version}" } " by yaiol" }
+                            div { class: "uis-dlg-about-id", "{app_name} " b { "v{app_version}" } " by {maker}" }
                             div { class: "uis-dlg-about-desc", "{about_desc}" }
                         }
                     }

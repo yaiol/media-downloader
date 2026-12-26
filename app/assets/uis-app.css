@@ -667,6 +667,7 @@ button.uis-chp:hover { opacity: .8; }
 .uis-bar-status {
   display: flex; align-items: center; gap: var(--uis-statusbar-gap);
   padding: 6px 16px;
+  height: 29px; box-sizing: border-box;   /* ONE height for a text-only footer (Apps Cockpit's), with or without text */
   background: var(--uis-bar-bgd);
   border-top: 1px solid var(--uis-border);
   color: var(--uis-text-dim);
@@ -817,15 +818,15 @@ ul.uis-dlp-sub { padding-left: 40px; }   /* a bullet list inside the description
 .uis-dlp-page-off { visibility: hidden; }
 .uis-dlp-image { aspect-ratio: 16 / 9; margin: 0 0 16px; border-radius: 8px; overflow: hidden; background: var(--uis-bg-row); }   /* a popup's picture: a fixed 16:9 box, the image fitted inside it, so the popup keeps one size whether or not the picture loads */
 .uis-dlp-image > img { display: block; width: 100%; height: 100%; object-fit: contain; }
-/* The field's SHAPE lives here, in the base - including the optional rule above it. It is OFF (width 0, no lead)
-   until `.divider` switches two TOKENS on: a variant names a value, it never writes geometry. */
+/* A labelled block of a form or a settings page. `.spaced` puts air above it, never a line: the air is a TOKEN the
+   variant switches on, so the shape stays in the base. */
 .uis-fld-labelled {
   display: flex; flex-direction: column; gap: 6px;
-  border-top: var(--uis-fld-labelled-rule, 0) solid var(--uis-border);
-  padding-top: var(--uis-fld-labelled-lead, 0);
   margin-top: var(--uis-fld-labelled-lead, 0);
 }
-.uis-fld-labelled.divider { --uis-fld-labelled-rule: 1px; --uis-fld-labelled-lead: 16px; }
+.uis-fld-labelled.spaced { --uis-fld-labelled-lead: 24px; }
+/* The ONE ruled block: Export / Import, set apart from the settings above it by a line. */
+.uis-fld-labelled.ruled { --uis-fld-labelled-lead: 24px; border-top: 1px solid var(--uis-border); padding-top: 24px; }
 .uis-fld-labelled-label {
   font-size: 11px; letter-spacing: 1px; text-transform: uppercase;
   font-weight: 600; color: var(--uis-accent);
@@ -944,10 +945,12 @@ ul.uis-dlp-sub { padding-left: 40px; }   /* a bullet list inside the description
 .uis-stg-rail > .uis-tab-set.vertical { --uis-tab-set-edge-r: 0; }
 .uis-stg-head { display: flex; align-items: center; gap: 4px; padding: 16px 12px 12px 8px; }
 .uis-stg-body { flex: 1; min-width: 0; overflow-y: auto; padding: 24px 32px; }
-/* The page is full-window, the CONTROLS are not: a select or a two-button theme row stretched across
-   1600px reads as broken, not as spacious. One readable column, left-aligned under the rail. */
-.uis-stg-page { max-width: 600px; }
-/* An app's own tab of the settings (an editor with a list and a form) uses the whole window, unlike the catalog's readable column. */
+/* A settings page takes the width the window has, so that TEXT (a hint, a description) is never cut narrow. A CONTROL, or
+   the row that holds one, keeps the width of a readable column: 600px. A block that lists long sentences says so with
+   .uis-stg-wide. The same rule for the form of a list editor, at 560px (its `.wide` form is wide throughout). */
+.uis-stg-page .uis-fld-labelled > :not(p, .uis-hnt, .uis-stg-wide) { max-width: 600px; }
+.uis-lvw-edit-form:not(.wide) .uis-fld-labelled > :not(p, .uis-hnt),
+.uis-lvw-edit-form:not(.wide) > :not(.uis-fld-labelled, p, .uis-hnt) { max-width: 560px; }
 /* Option rows on the page (Theme) keep their label width instead of splitting the column — the
    catalog token, as ai-music-seed's articulation pills use it. */
 .uis-stg-page .uis-opt-set { --uis-opt-flex: 0 0 auto; }

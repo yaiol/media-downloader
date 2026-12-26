@@ -36,6 +36,10 @@ pub struct Saved {
     pub album: Option<String>,
     pub track: Option<(u32, u32)>,
     pub set: Option<SavedSet>,
+    /// The languages of the sound tracks the video offers (two or more), as the lookup gave them.
+    pub languages: Vec<String>,
+    /// The one of them the site calls the original, when it says.
+    pub original: Option<String>,
     /// The file the download made, when it finished.
     pub done: Option<PathBuf>,
 }
@@ -66,7 +70,11 @@ pub fn save(rows: &[Saved]) {
 /// A file that is missing or cannot be read is an empty list, never an error.
 fn load_from(path: &Path) -> Vec<Saved> {
     let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
-    let rows: Vec<Saved> = serde_json::from_str(&text).unwrap_or_default();
+    usable(serde_json::from_str(&text).unwrap_or_default())
+}
+
+/// The rows that name a link.
+pub fn usable(rows: Vec<Saved>) -> Vec<Saved> {
     rows.into_iter().filter(|r| !r.url.is_empty()).collect()
 }
 

@@ -32,16 +32,28 @@ pub struct Settings {
     pub audio_destination_id: String,
     /// A file that is already there is replaced (otherwise it is left alone).
     pub replace: bool,
-    /// The traffic sets (a speed limit for all the downloads together, and how many run at once), in the order the user keeps them.
-    pub traffics: Vec<engine::traffic::Traffic>,
-    /// The traffic set picked in the panel (an id of `traffics`).
-    pub traffic_id: String,
+    /// How tall the video player was last dragged, in pixels; None = the default share of the window.
+    pub player_height: Option<u32>,
+    /// The bandwidth sets (a speed limit for all the downloads together, and how many run at once), in the order the user keeps them.
+    /// The alias is the name up to 1.0.3, so a file saved by those versions keeps its sets.
+    #[serde(alias = "traffics")]
+    pub bandwidths: Vec<engine::bandwidth::Bandwidth>,
+    /// The bandwidth set picked in the panel (an id of `bandwidths`).
+    #[serde(alias = "traffic_id")]
+    pub bandwidth_id: String,
     /// When a video needs a signed-in visitor, borrow the login of a browser on this PC (see `engine::browsers`).
     pub login: bool,
     /// A cookies.txt the user exported from a signed-in browser; empty = none. Tried before the browsers (see `engine::browsers::Signin`).
     pub cookies_file: String,
     /// Write the title, artist, album, track number and cover into an audio file.
     pub tag: bool,
+    /// Write the page address of a download into the file's comment, video and sound. On its own, whatever `tag` says.
+    pub link: bool,
+    /// Copy a Suno id found in a downloaded file's comment into its `YAIOL_AIID` tag.
+    pub suno_id: bool,
+    /// Write the page address into a tag of its own, named `url_tag_name`; the comment is `link`'s.
+    pub url_tag: bool,
+    pub url_tag_name: engine::aiid::UrlTag,
     /// A folder picked with "Pick Destination…": used for this run only, never added to `destinations` (so it is not saved).
     #[serde(skip)]
     pub picked: Option<engine::destination::Destination>,
@@ -52,7 +64,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { lang: "en".to_owned(), theme: "light".to_owned(), presets: engine::preset::seeded(false), preset_id: "video-best".to_owned(), audios: engine::preset::seeded(true), audio_id: "audio-mp3".to_owned(), destinations: vec![engine::destination::Destination::seeded()], destination_id: "default-downloads".to_owned(), audio_destination_id: "default-downloads".to_owned(), replace: false, traffics: engine::traffic::seeded(), traffic_id: "traffic-unlimited".to_owned(), login: true, cookies_file: String::new(), tag: true, picked: None, audio_picked: None }
+        Self { lang: "en".to_owned(), theme: "light".to_owned(), presets: engine::preset::seeded(false), preset_id: "video-best".to_owned(), audios: engine::preset::seeded(true), audio_id: "audio-mp3".to_owned(), destinations: vec![engine::destination::Destination::seeded()], destination_id: "default-downloads".to_owned(), audio_destination_id: "default-downloads".to_owned(), replace: false, player_height: None, bandwidths: engine::bandwidth::seeded(), bandwidth_id: "bandwidth-unlimited".to_owned(), login: true, cookies_file: String::new(), tag: true, link: true, suno_id: true, url_tag: true, url_tag_name: Default::default(), picked: None, audio_picked: None }
     }
 }
 
@@ -78,7 +90,8 @@ impl Settings {
             return one.clone();
         }
         let list = engine::destination::repaired(self.destinations.clone());
-        list.iter().find(|d| d.id == id).cloned().unwrap_or_else(|| list[0].clone())
+        // The saved pick may be one made for the other list (its kind was changed since): the first one offered for this list stands in.
+        list.iter().find(|d| d.id == id && d.kind.serves(audio)).or_else(|| list.iter().find(|d| d.kind.serves(audio))).cloned().unwrap_or_else(|| list[0].clone())
     }
 
     /// The id of the destination that writes into `dir`: one already saved for it, or a new entry named after the folder.
@@ -94,7 +107,7 @@ impl Settings {
 
     /// Use `dir` for the downloads of a kind without saving a destination for it: a saved one that already writes there is chosen, else a one-off.
     pub fn pick_folder_once(&mut self, audio: bool, dir: &Path) {
-        if let Some(id) = self.destinations.iter().find(|d| d.writes_to(dir)).map(|d| d.id.clone()) {
+        if let Some(id) = self.destinations.iter().find(|d| d.writes_to(dir) && d.kind.serves(audio)).map(|d| d.id.clone()) {
             self.set_destination(audio, id);
             return;
         }
@@ -104,10 +117,10 @@ impl Settings {
         if audio { self.audio_picked = Some(one) } else { self.picked = Some(one) }
     }
 
-    /// The traffic set picked in the panel, or the first one when the saved id is no longer in the list.
-    pub fn traffic(&self) -> engine::traffic::Traffic {
-        let list = engine::traffic::repaired(self.traffics.clone());
-        list.iter().find(|t| t.id == self.traffic_id).cloned().unwrap_or_else(|| list[0].clone())
+    /// The bandwidth set picked in the panel, or the first one when the saved id is no longer in the list.
+    pub fn bandwidth(&self) -> engine::bandwidth::Bandwidth {
+        let list = engine::bandwidth::repaired(self.bandwidths.clone());
+        list.iter().find(|t| t.id == self.bandwidth_id).cloned().unwrap_or_else(|| list[0].clone())
     }
 
     /// The list of presets of a kind.
@@ -195,10 +208,15 @@ pub fn save(settings: &Settings) {
 
 fn load_from(path: &Path) -> Settings {
     let Ok(text) = fs::read_to_string(path) else { return Settings::default() };
-    let Ok(mut s) = serde_json::from_str::<Settings>(&text) else { return Settings::default() };
+    from_text(&text).unwrap_or_default()
+}
+
+/// The settings a settings file holds, brought up to date; `None` when it is not one (an import then changes nothing).
+pub fn from_text(text: &str) -> Option<Settings> {
+    let raw = serde_json::from_str::<serde_json::Value>(text).ok().filter(serde_json::Value::is_object)?;
+    let mut s = serde_json::from_str::<Settings>(text).ok()?;
     // A file from before the presets were two lists held both kinds in one: they are told apart by what each one is.
-    let raw = serde_json::from_str::<serde_json::Value>(&text).ok();
-    if let Some(old) = raw.as_ref().and_then(|v| v.get("presets")).and_then(|p| p.as_array()).filter(|_| !text.contains("\"audios\"")) {
+    if let Some(old) = raw.get("presets").and_then(|p| p.as_array()).filter(|_| !text.contains("\"audios\"")) {
         let all: Vec<engine::preset::Preset> = old.iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
         s.audios = all.iter().filter(|p| p.is_audio()).cloned().collect();
         if let Some(picked) = all.iter().find(|p| p.id == s.preset_id && p.is_audio()) {
@@ -208,7 +226,7 @@ fn load_from(path: &Path) -> Settings {
     s.presets = engine::preset::repaired(std::mem::take(&mut s.presets), false);
     s.audios = engine::preset::repaired(std::mem::take(&mut s.audios), true);
     // A file from before destinations held ONE folder: it becomes a destination of its own, and the picked one.
-    if let Some(old) = raw.as_ref().and_then(|v| v.get("folder").and_then(|f| f.as_str().map(str::to_owned))) {
+    if let Some(old) = raw.get("folder").and_then(|f| f.as_str().map(str::to_owned)) {
         if !old.trim().is_empty() && !text.contains("\"destinations\"") {
             let id = s.destination_for_folder(Path::new(old.trim()));
             s.destination_id = id;
@@ -219,16 +237,16 @@ fn load_from(path: &Path) -> Settings {
         s.audio_destination_id = s.destination_id.clone();
     }
     s.destinations = engine::destination::repaired(std::mem::take(&mut s.destinations));
-    // A file from before the traffic sets held ONE number, how many download at once: it becomes the count of the unlimited set.
-    if !text.contains("\"traffics\"") {
-        if let Some(n) = raw.as_ref().and_then(|v| v.get("parallel")).and_then(|n| n.as_u64()) {
-            if let Some(first) = s.traffics.first_mut() {
-                first.parallel = (n as u32).clamp(1, engine::traffic::MAX_PARALLEL);
+    // A file from before the bandwidth sets held ONE number, how many download at once: it becomes the count of the unlimited set.
+    if !text.contains("\"bandwidths\"") && !text.contains("\"traffics\"") {
+        if let Some(n) = raw.get("parallel").and_then(|n| n.as_u64()) {
+            if let Some(first) = s.bandwidths.first_mut() {
+                first.parallel = (n as u32).clamp(1, engine::bandwidth::MAX_PARALLEL);
             }
         }
     }
-    s.traffics = engine::traffic::repaired(std::mem::take(&mut s.traffics));
-    s
+    s.bandwidths = engine::bandwidth::repaired(std::mem::take(&mut s.bandwidths));
+    Some(s)
 }
 
 fn save_to(path: &Path, settings: &Settings) {
@@ -251,7 +269,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let p = temp("roundtrip").join("settings.json");
-        let s = Settings { lang: "ar".to_owned(), theme: "dark".to_owned(), presets: engine::preset::seeded(false), preset_id: "video-mp4-720".to_owned(), audios: engine::preset::seeded(true), audio_id: "audio-opus".to_owned(), destinations: vec![engine::destination::Destination::new("Music", r"C:/music")], destination_id: "x".to_owned(), audio_destination_id: "y".to_owned(), replace: true, traffics: engine::traffic::seeded(), traffic_id: "traffic-background".to_owned(), login: false, cookies_file: "C:/x/cookies.txt".to_owned(), tag: false, picked: None, audio_picked: None };
+        let s = Settings { lang: "ar".to_owned(), theme: "dark".to_owned(), presets: engine::preset::seeded(false), preset_id: "video-mp4-720".to_owned(), audios: engine::preset::seeded(true), audio_id: "audio-opus".to_owned(), destinations: vec![engine::destination::Destination::new("Music", r"C:/music")], destination_id: "x".to_owned(), audio_destination_id: "y".to_owned(), replace: true, player_height: Some(420), bandwidths: engine::bandwidth::seeded(), bandwidth_id: "bandwidth-background".to_owned(), login: false, cookies_file: "C:/x/cookies.txt".to_owned(), tag: false, link: false, suno_id: false, url_tag: false, url_tag_name: engine::aiid::UrlTag::YaiolUrl, picked: None, audio_picked: None };
         save_to(&p, &s);
         assert!(load_from(&p) == s);
         let _ = fs::remove_dir_all(p.parent().unwrap());
@@ -358,20 +376,23 @@ mod tests {
         fs::write(&p, r#"{ "theme": "dark" }"#).unwrap();
         let s = load_from(&p);
         assert_eq!((s.lang.as_str(), s.theme.as_str()), ("en", "dark"));
-        assert_eq!((s.preset_id.as_str(), s.traffic().parallel), ("video-best", 2));
+        assert_eq!((s.preset_id.as_str(), s.bandwidth().parallel), ("video-best", 2));
         let _ = fs::remove_file(p);
     }
 
     #[test]
     fn an_older_file_keeps_its_count_in_the_unlimited_set_and_a_saved_list_is_kept() {
-        let p = temp("traffic");
+        let p = temp("bandwidth");
         fs::write(&p, r#"{ "parallel": 4 }"#).unwrap();
         let s = load_from(&p);
-        assert_eq!((s.traffic().limit_kbps, s.traffic().parallel), (None, 4));
-        fs::write(&p, r#"{ "parallel": 4, "traffics": [ { "id": "x", "name": "Night", "limit_kbps": 200, "parallel": 1 } ], "traffic_id": "gone" }"#).unwrap();
+        assert_eq!((s.bandwidth().limit_kbps, s.bandwidth().parallel), (None, 4));
+        fs::write(&p, r#"{ "parallel": 4, "bandwidths": [ { "id": "x", "name": "Night", "limit_kbps": 200, "parallel": 1 } ], "bandwidth_id": "gone" }"#).unwrap();
         let s = load_from(&p);
-        assert_eq!(s.traffics.len(), 1, "a saved list is not given the seeded sets again");
-        assert_eq!(s.traffic().name, "Night", "an id that is no longer in the list falls back to the first set");
+        assert_eq!(s.bandwidths.len(), 1, "a saved list is not given the seeded sets again");
+        assert_eq!(s.bandwidth().name, "Night", "an id that is no longer in the list falls back to the first set");
+        fs::write(&p, r#"{ "parallel": 4, "traffics": [ { "id": "y", "name": "Day", "parallel": 3 }, { "id": "z", "name": "Slow", "parallel": 1 } ], "traffic_id": "z" }"#).unwrap();
+        let s = load_from(&p);
+        assert_eq!((s.bandwidths.len(), s.bandwidth().name.as_str(), s.bandwidths[0].parallel), (2, "Slow", 3), "a file saved under the old names keeps its sets and its pick");
         let _ = fs::remove_file(p);
     }
 }

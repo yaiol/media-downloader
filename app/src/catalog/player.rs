@@ -1,7 +1,7 @@
-// twin: uis-ctl-player.jsx jsx@b752806a8cbd rsx@09ca06a4914a
+// twin: uis-ctl-player.jsx jsx@37c64f884ef8 rsx@7a6d95931b6f
 //! UisPlayer - twin of `uis-ctl-player.jsx`: the player of a finished file. The title, the picture of a video, the two
 //! times (now, length), the position slider on the full width, then one bar of buttons: previous, play / pause, stop,
-//! next, the volume, and close at the far end. Same classes and element order, so the paired `uis-ctl-player.css` skins it.
+//! next and the volume; close is at the right end of the title row. Same classes and element order, so the paired `uis-ctl-player.css` skins it.
 //!
 //! It only DRAWS and reports: the app plays the file. `position` and `length` are seconds, `volume` is 0 to 1, `playing`
 //! chooses the play or the pause icon, `picture` is the address of the video's picture (none = a sound, no picture box),
@@ -79,6 +79,15 @@ pub fn UisPlayer(
                 span { class: "uis-ply-title", title: "{title}", "{title}" }
                 if !error.is_empty() {
                     span { class: "uis-ply-error", "{error}" }
+                }
+                span { class: "uis-bar-spacer" }
+                button {
+                    r#type: "button",
+                    class: "uis-btn ico subtle",
+                    title: "{labels.close}",
+                    "aria-label": "{labels.close}",
+                    onclick: move |_| on_close.call(()),
+                    Icon { width: 14, height: 14, icon: LdX }
                 }
             }
             if let Some(url) = &picture {
@@ -172,15 +181,6 @@ pub fn UisPlayer(
                             on_volume.call(v);
                         }
                     },
-                }
-                span { class: "uis-bar-spacer" }
-                button {
-                    r#type: "button",
-                    class: "uis-btn ico subtle",
-                    title: "{labels.close}",
-                    "aria-label": "{labels.close}",
-                    onclick: move |_| on_close.call(()),
-                    Icon { width: 14, height: 14, icon: LdX }
                 }
             }
         }

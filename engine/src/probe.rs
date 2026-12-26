@@ -61,6 +61,31 @@ pub struct Item {
     pub set: Option<SetInfo>,
     /// The listing gave a real title. A track of a SoundCloud set comes with an id and an address only, so `title` is its id until it is looked up.
     pub titled: bool,
+    /// The languages of the sound tracks the site offers for this video, only when there are two or more (one language is nothing to choose
+    /// from), in the order yt-dlp lists them, upper case (`EN`, `FR`). A playlist's flat entries list no formats, so they have none.
+    pub languages: Vec<String>,
+    /// Which of `languages` is the video's own (the track the site labels "original"), when the site says so: YouTube does, in English
+    /// because yt-dlp asks in English. Other sites give a language and no such label.
+    pub original: Option<String>,
+}
+
+/// The sound tracks' languages of a video's formats, each once, and the one the site calls the original. Both empty when fewer than two languages.
+fn audio_languages(formats: Option<&Vec<Value>>) -> (Vec<String>, Option<String>) {
+    let mut found: Vec<String> = Vec::new();
+    let mut original = None;
+    for f in formats.into_iter().flatten() {
+        let sound = f.get("acodec").and_then(Value::as_str).is_some_and(|a| a != "none");
+        let language = f.get("language").and_then(Value::as_str).map(|l| l.trim().to_uppercase()).filter(|l| !l.is_empty());
+        if let (true, Some(language)) = (sound, language) {
+            if original.is_none() && f.get("format_note").and_then(Value::as_str).is_some_and(|n| n.to_lowercase().contains("original")) {
+                original = Some(language.clone());
+            }
+            if !found.contains(&language) {
+                found.push(language);
+            }
+        }
+    }
+    if found.len() < 2 { (Vec::new(), None) } else { (found, original) }
 }
 
 /// What the listing says about a set: the words a destination's sub-folder pattern may use.
@@ -142,6 +167,9 @@ fn name_untitled(ytdlp: &Path, deno: Option<&Path>, items: &mut [Item], signin: 
                 i.duration = i.duration.or(one.duration);
                 i.uploader = i.uploader.take().or(one.uploader);
                 i.thumbnail = i.thumbnail.take().or(one.thumbnail);
+                if i.languages.is_empty() {
+                    (i.languages, i.original) = (one.languages, one.original);
+                }
             }
         }
     }
@@ -201,7 +229,8 @@ fn item(v: &Value, asked: Option<&str>, site: Option<&str>) -> Option<Item> {
         Some(f) => f.iter().all(no_picture),
         None => is_sound_site(&key),
     };
-    Some(Item { url, title, duration, uploader: text("uploader").or_else(|| text("channel")), thumbnail, audio_only, album: None, track: None, set: None, titled })
+    let (languages, original) = audio_languages(formats);
+    Some(Item { url, title, duration, uploader: text("uploader").or_else(|| text("channel")), thumbnail, audio_only, album: None, track: None, set: None, titled, languages, original })
 }
 
 #[cfg(test)]
@@ -216,6 +245,20 @@ mod tests {
         assert_eq!(items[0].url, "https://example.test/watch?v=abc");
         assert_eq!((items[0].title.as_str(), items[0].duration), ("A film", Some(61)));
         assert_eq!(items[0].uploader.as_deref(), Some("Someone"));
+    }
+
+    #[test]
+    fn the_sound_tracks_languages_are_listed_once_each_and_only_when_there_are_two() {
+        let dubbed = r#"{"id":"a","title":"T","webpage_url":"https://example.test/a","formats":[{"vcodec":"avc1","acodec":"none"},{"vcodec":"none","acodec":"opus","language":"fr","format_note":"French (default), medium"},{"vcodec":"none","acodec":"opus","language":"en","format_note":"English original, medium"},{"vcodec":"none","acodec":"mp4a","language":"en"}]}"#;
+        let item = &parse(dubbed, "x").unwrap()[0];
+        assert_eq!(item.languages, ["FR", "EN"]);
+        assert_eq!(item.original.as_deref(), Some("EN"));
+        let unlabelled = r#"{"id":"a","title":"T","webpage_url":"https://example.test/a","formats":[{"vcodec":"none","acodec":"opus","language":"fr"},{"vcodec":"none","acodec":"opus","language":"en"}]}"#;
+        assert_eq!(parse(unlabelled, "x").unwrap()[0].original, None);
+        let one = r#"{"id":"a","title":"T","webpage_url":"https://example.test/a","formats":[{"vcodec":"none","acodec":"opus","language":"en"},{"vcodec":"none","acodec":"mp4a","language":"en"}]}"#;
+        assert!(parse(one, "x").unwrap()[0].languages.is_empty());
+        let none = r#"{"id":"a","title":"T","webpage_url":"https://example.test/a","formats":[{"vcodec":"none","acodec":"opus"}]}"#;
+        assert!(parse(none, "x").unwrap()[0].languages.is_empty());
     }
 
     #[test]

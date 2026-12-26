@@ -1,6 +1,6 @@
-// twin: uis-icons.jsx jsx@f62a90bed613 rsx@9d8779fc1001
+// twin: uis-icons.jsx jsx@56bdd8be4378 rsx@84dbb88e71d3
 //! Twin of `uis-icons.jsx`. Lucide glyphs come from the `dioxus-free-icons` lucide set, never from
-//! hand copies; the GitHub mark is the one custom glyph, kept as the same path data.
+//! hand copies; the two drawn here are the ones that set lacks (the GitHub mark, `brush-cleaning`), with the same path data as the JSX.
 //! Differs: none in behaviour; the extra attributes are spread onto the svg as the JSX's `...props` are.
 
 use dioxus::prelude::*;
@@ -30,6 +30,37 @@ pub fn UisIcoGithub(
                 transform: "scale(64)",
                 fill: "currentColor",
             }
+        }
+    }
+}
+
+/// lucide `brush-cleaning` ("remove the finished rows"). The `dioxus-free-icons` set does not have it.
+#[component]
+pub fn UisIcoBrushCleaning(
+    #[props(default = 14)] size: u32,
+    /// Any attribute of the `<svg>` - the JSX's `...props`.
+    #[props(extends = GlobalAttributes)]
+    attributes: Vec<Attribute>,
+) -> Element {
+    rsx! {
+        svg {
+            "data-icon": "lucide:brush-cleaning",
+            width: "{size}",
+            height: "{size}",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            xmlns: "http://www.w3.org/2000/svg",
+            "aria-hidden": "true",
+            "focusable": "false",
+            ..attributes,
+            path { d: "m16 22-1-4" }
+            path { d: "M19 14a1 1 0 0 0 1-1v-1a2 2 0 0 0-2-2h-3a1 1 0 0 1-1-1V4a2 2 0 0 0-4 0v5a1 1 0 0 1-1 1H6a2 2 0 0 0-2 2v1a1 1 0 0 0 1 1" }
+            path { d: "M19 14H5l-1.973 6.767A1 1 0 0 0 4 22h16a1 1 0 0 0 .973-1.233z" }
+            path { d: "m8 22 1-4" }
         }
     }
 }

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.4 — 2026-12-26
+
+- Traffic limits are now called Bandwidth sets, edited in Settings > Network and picked at the bottom of the window. A change applies at once, including to downloads already running
+- New snail button: slows all downloads together to 10 KB/s until you press it again
+- The bottom of the window shows the total download speed
+- Video and Audio each have their own Download, Pause and Stop, and their own number of simultaneous downloads
+- A link added while its list is downloading joins the run
+- A link dragged from a browser onto the window is added to the list shown
+- Every row can open its link in the browser, and a double click on a finished row plays its file
+- A video with sound in several languages shows them as badges, with the original highlighted
+- The Bridge browser extension can give the app fresh cookies for a video that needs you signed in; an icon in the header shows whether it is connected
+- Files being downloaded are kept out of the destination folder until they are finished
+- A destination can be for video, for audio, or for both
+- Tags have their own Settings tab, with separate choices to put the page address in the comment, to put it in a tag of its own, and to save a Suno id in its own tag, for video and sound files
+- Settings > General exports settings and both lists to a file and imports them back
+- A video's player can be resized by dragging the bar under it, and its close button is at the right end of the title row
+- The Windows installer says when the app is open, instead of ending without replacing it
+- The repository carries the MIT licence
+
 ## 1.0.3 — 2026-11-22
 
 - The Windows installer now asks whether to install for everyone on the computer or only for you. "Only for you" needs no administrator prompt and installs to your own Programs folder. An update keeps the choice and folder of the previous install, and the uninstaller removes what that install wrote

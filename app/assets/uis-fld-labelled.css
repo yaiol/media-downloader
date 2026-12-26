@@ -151,6 +151,31 @@
   field-sizing: content;
 }
 
+/* A checkbox row of a compact panel: the compact type size and a smaller box. */
+.uis-cmp-panel .uis-chk-lbl {
+  min-height: var(--uis-cmp-h);
+  gap: var(--uis-cmp-gap);
+  font-size: var(--uis-cmp-font);
+}
+
+.uis-cmp-panel .uis-chk-box {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+}
+
+.uis-cmp-panel .uis-chk-box:checked::after {
+  left: 3px;
+  top: 0;
+  width: 3px;
+  height: 7px;
+}
+
+/* .uis-cmp-fit - beside .uis-cmp-panel: a number box keeps the width it was given instead of filling its row. */
+.uis-cmp-fit .uis-fld-labelled-ctl > .uis-num {
+  flex: 0 0 auto;
+}
+
 /* .uis-cmp-drawer - a panel of NUMERIC compact fields (a grading drawer, an equaliser, a level panel): the label column is
    fixed, the number box is 44px with its text right-aligned and no steppers (it is dragged), the reset beside it is
    square. Sits beside .uis-cmp-panel on the same element. */

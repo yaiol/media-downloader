@@ -5,20 +5,21 @@
 //! ⚠ NO HARDCODED UI STRINGS. File types (MP4, MKV, WebM, MP3, M4A, Opus) and heights (1080p) are names and stay literal;
 //! everything else goes through the t() lookup with a literal key at the call site.
 
+use crate::catalog::{UisLvwEditor, UisLvwRow, uis_lvw_move};
 use crate::{
     catalog::UisNum,
     i18n,
     settings::{self, Settings},
 };
-use dioxus::{html::input_data::MouseButton, prelude::*};
+use dioxus::prelude::*;
 use dioxus_free_icons::{
     Icon,
-    icons::ld_icons::{LdCopy, LdFolderOpen, LdPlus, LdTrash2},
+    icons::ld_icons::{LdFolderOpen},
 };
 use engine::{
-    destination::{self, Destination},
+    destination::{self, Destination, Kind},
     preset::{self, AudioFormat, Container, Mode, Preset},
-    traffic::{self, Traffic},
+    bandwidth::{self, Bandwidth},
 };
 
 /// The keys of the Settings tabs of the video presets and of the audio presets (as in Video Studio).
@@ -26,19 +27,8 @@ pub const PRESETS: &str = "presets";
 pub const AUDIO: &str = "audio";
 /// The key of the Settings tab of the destinations.
 pub const DESTINATIONS: &str = "destinations";
-
-/// Put the dragged entry into the slot of the one it was dragged over. The order of the saved list IS the order everywhere (this list
-/// and the panel's drop-down), so this is the whole feature: the editor only decides when to call it.
-fn reorder<T>(items: &mut Vec<T>, id: impl Fn(&T) -> &str, dragged: &str, target: &str) {
-    let from = items.iter().position(|x| id(x) == dragged);
-    let to = items.iter().position(|x| id(x) == target);
-    if let (Some(from), Some(to)) = (from, to) {
-        if from != to {
-            let item = items.remove(from);
-            items.insert(to, item);
-        }
-    }
-}
+/// The Tags tab: what is written into a downloaded file.
+pub const TAGS: &str = "tags";
 
 fn edit_preset(mut settings: Signal<Settings>, audio: bool, id: &str, edit: impl FnOnce(&mut Preset)) {
     let mut s = settings.write();
@@ -50,7 +40,6 @@ fn edit_preset(mut settings: Signal<Settings>, audio: bool, id: &str, edit: impl
 #[component]
 pub fn PresetEditor(settings: Signal<Settings>, audio: bool) -> Element {
     let mut selected = use_signal(|| settings.read().picked_id(audio).to_owned());
-    let mut dragging = use_signal(|| Option::<String>::None);
 
     let lang = settings.read().lang.clone();
     let t = |key: &str| i18n::t(&lang, key);
@@ -92,100 +81,43 @@ pub fn PresetEditor(settings: Signal<Settings>, audio: bool) -> Element {
     }
 
     rsx! {
-        div { class: "manager",
-            div { class: "manager-list uis-lvw-reorder",
-                div { class: "manager-actions",
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_new}",
-                        "aria-label": "{s_new}",
-                        onclick: move |_| {
-                            let p = Preset::new(&s_new, audio);
-                            selected.set(p.id.clone());
-                            settings.write().list_mut(audio).push(p);
-                        },
-                        Icon { width: 14, height: 14, icon: LdPlus }
-                    }
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_dup}",
-                        "aria-label": "{s_dup}",
-                        onclick: move |_| {
-                            let src = settings.read().list(audio).iter().find(|p| p.id == id_for_dup).cloned();
-                            if let Some(mut p) = src {
-                                p.id = preset::new_id();
-                                p.name = format!("{} 2", p.name);
-                                selected.set(p.id.clone());
-                                settings.write().list_mut(audio).push(p);
-                            }
-                        },
-                        Icon { width: 14, height: 14, icon: LdCopy }
-                    }
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_del}",
-                        "aria-label": "{s_del}",
-                        disabled: !can_delete,
-                        onclick: move |_| {
-                            settings.write().list_mut(audio).retain(|p| p.id != id_for_del);
-                            let first = engine::preset::repaired(settings.read().list(audio).clone(), audio)[0].id.clone();
-                            selected.set(first.clone());
-                            // The one picked in the panel may be the one just deleted.
-                            if !settings.read().list(audio).iter().any(|p| p.id == settings.read().picked_id(audio)) {
-                                settings.write().set_picked(audio, first);
-                            }
-                        },
-                        Icon { width: 14, height: 14, icon: LdTrash2 }
-                    }
+        UisLvwEditor {
+            items: presets.iter().map(|p| UisLvwRow { key: p.id.clone(), name: p.name.clone(), sub: None, badge: Some(p.badge().to_string()), fixed: false }).collect::<Vec<_>>(),
+            selected: cur_id.clone(),
+            new_label: s_new.clone(),
+            duplicate_label: s_dup,
+            delete_label: s_del,
+            hint: s_reorder,
+            can_delete,
+            on_select: move |id: String| {
+                selected.set(id.clone());
+                settings.write().set_picked(audio, id.clone());
+            },
+            on_move: move |(from, over): (String, String)| uis_lvw_move(settings.write().list_mut(audio), |p| p.id.as_str(), &from, &over),
+            on_new: move |_| {
+                let p = Preset::new(&s_new, audio);
+                selected.set(p.id.clone());
+                settings.write().list_mut(audio).push(p);
+            },
+            on_duplicate: move |_| {
+                let src = settings.read().list(audio).iter().find(|p| p.id == id_for_dup).cloned();
+                if let Some(mut p) = src {
+                    p.id = preset::new_id();
+                    p.name = format!("{} 2", p.name);
+                    selected.set(p.id.clone());
+                    settings.write().list_mut(audio).push(p);
                 }
-                div { class: "uis-lvw-scroll",
-                    for p in presets.iter() {
-                        {
-                            let id = p.id.clone();
-                            let id_down = p.id.clone();
-                            let id_over = p.id.clone();
-                            let active = p.id == cur_id;
-                            let moving = dragging().as_deref() == Some(p.id.as_str());
-                            rsx! {
-                                button {
-                                    key: "{p.id}",
-                                    class: match (active, moving) {
-                                        (_, true) => "uis-lvw-item reordering",
-                                        (true, _) => "uis-lvw-item active",
-                                        _ => "uis-lvw-item",
-                                    },
-                                    onpointerdown: move |e| {
-                                        if e.trigger_button() == Some(MouseButton::Primary) {
-                                            dragging.set(Some(id_down.clone()));
-                                        }
-                                    },
-                                    onpointerenter: move |e| {
-                                        let Some(from) = dragging() else { return };
-                                        if !e.held_buttons().contains(MouseButton::Primary) {
-                                            dragging.set(None);
-                                            return;
-                                        }
-                                        reorder(settings.write().list_mut(audio), |p| p.id.as_str(), &from, &id_over);
-                                    },
-                                    onpointerup: move |_| dragging.set(None),
-                                    onclick: move |_| {
-                                        selected.set(id.clone());
-                                        settings.write().set_picked(audio, id.clone());
-                                    },
-                                    div { class: "uis-lvw-item-body",
-                                        div { class: "uis-lvw-item-name", "{p.name}" }
-                                    }
-                                    if !p.badge().is_empty() {
-                                        span { class: "uis-lvw-item-badge", "{p.badge()}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            },
+            on_delete: move |_| {
+                settings.write().list_mut(audio).retain(|p| p.id != id_for_del);
+                let first = engine::preset::repaired(settings.read().list(audio).clone(), audio)[0].id.clone();
+                selected.set(first.clone());
+                // The one picked in the panel may be the one just deleted.
+                if !settings.read().list(audio).iter().any(|p| p.id == settings.read().picked_id(audio)) {
+                    settings.write().set_picked(audio, first);
                 }
-                p { class: "uis-hnt", "{s_reorder}" }
-            }
-            div { class: "manager-form",
+            },
+            div { class: "uis-lvw-edit-form",
                 div { class: "uis-fld-labelled",
                     label { class: "uis-fld-labelled-label", "{s_name}" }
                     input {
@@ -338,7 +270,6 @@ fn with_token(text: &str, from: usize, to: usize, token: &str) -> (String, usize
 #[component]
 pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
     let mut selected = use_signal(|| settings.read().destination_id_of(audio).to_owned());
-    let mut dragging = use_signal(|| Option::<String>::None);
 
     let lang = settings.read().lang.clone();
     let t = |key: &str| i18n::t(&lang, key);
@@ -346,7 +277,19 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
     let dests = settings.read().destinations.clone();
     let current = dests.iter().find(|d| d.id == selected()).unwrap_or(&dests[0]).clone();
     let cur_id = current.id.clone();
-    let can_delete = dests.len() > 1;
+    // A destination can go only when the others still offer one for each list.
+    let can_delete = [false, true].into_iter().all(|audio| dests.iter().any(|d| d.id != current.id && d.kind.serves(audio)));
+    let (s_video, s_audio) = (t("lblMainVideo"), t("lblWorkAudio"));
+    let s_kind = t("lblDstKind");
+    let s_kind_both = t("lblDstKindBoth");
+    let s_kind_video = t("lblDstKindVideo");
+    let s_kind_audio = t("lblDstKindAudio");
+    let id_for_kind = cur_id.clone();
+    let kind_value = match current.kind {
+        Kind::Both => "both",
+        Kind::Video => "video",
+        Kind::Audio => "audio",
+    };
 
     let s_new = t("btnMngNew");
     let s_dup = t("btnMngDuplicate");
@@ -356,7 +299,7 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
     let s_folder = t("lblDstFolder");
     let s_browse = t("btnDstBrowse");
     let s_pattern = t("lblDstFileName");
-    let s_hint = t("msgDstNameHint");
+    let s_hint = if current.kind == Kind::Video { t("msgDstNameHintVideo") } else { t("msgDstNameHint") };
     let s_preview = t("lblDstPreview");
     let s_downloads = t("msgDstDownloadsFolder");
 
@@ -369,113 +312,75 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
     let s_set_hint = t("msgDstSetFolderHint");
     let id_for_dup = cur_id.clone();
     let id_for_del = cur_id.clone();
+    // A set's sub-folder is for sound only: a video destination never has one.
+    let sets = current.kind != Kind::Video;
     let example = format!(
         "{}/{}{}",
         settings::folder_of(&current).display(),
-        if current.set_folder { format!("{}/", destination::set_preview(&current.set_pattern)) } else { String::new() },
-        destination::preview(&current.pattern)
+        if sets && current.set_folder { format!("{}/", destination::set_preview(&current.set_pattern)) } else { String::new() },
+        destination::preview_as(&current.pattern, if current.kind == Kind::Audio { "mp3" } else { "mp4" })
     );
     let id_for_set_pattern = cur_id.clone();
     let s_set_pattern = t("lblDstSetName");
     let s_set_pattern_hint = t("msgDstSetPatternHint");
 
     rsx! {
-        div { class: "manager",
-            div { class: "manager-list uis-lvw-reorder",
-                div { class: "manager-actions",
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_new}",
-                        "aria-label": "{s_new}",
-                        onclick: move |_| {
-                            let d = Destination::new(&s_new, "");
-                            selected.set(d.id.clone());
-                            settings.write().destinations.push(d);
-                        },
-                        Icon { width: 14, height: 14, icon: LdPlus }
-                    }
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_dup}",
-                        "aria-label": "{s_dup}",
-                        onclick: move |_| {
-                            let src = settings.read().destinations.iter().find(|d| d.id == id_for_dup).cloned();
-                            if let Some(mut d) = src {
-                                d.id = preset::new_id();
-                                d.name = format!("{} 2", d.name);
-                                selected.set(d.id.clone());
-                                settings.write().destinations.push(d);
-                            }
-                        },
-                        Icon { width: 14, height: 14, icon: LdCopy }
-                    }
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_del}",
-                        "aria-label": "{s_del}",
-                        disabled: !can_delete,
-                        onclick: move |_| {
-                            settings.write().destinations.retain(|d| d.id != id_for_del);
-                            let first = settings.read().destinations[0].id.clone();
-                            selected.set(first.clone());
-                            // The one picked in the panel (for either list) may be the one just deleted.
-                            for kind in [false, true] {
-                                let gone = !settings.read().destinations.iter().any(|d| d.id == settings.read().destination_id_of(kind));
-                                if gone && settings.read().one_off(kind).is_none_or(|one| one.id != settings.read().destination_id_of(kind)) {
-                                    settings.write().set_destination(kind, first.clone());
-                                }
-                            }
-                        },
-                        Icon { width: 14, height: 14, icon: LdTrash2 }
+        UisLvwEditor {
+            items: dests
+                .iter()
+                .map(|d| {
+                    let shown = if d.folder.trim().is_empty() { s_downloads.clone() } else { d.folder.clone() };
+                    let badge = match d.kind {
+                        Kind::Both => None,
+                        Kind::Video => Some(s_video.clone()),
+                        Kind::Audio => Some(s_audio.clone()),
+                    };
+                    UisLvwRow { key: d.id.clone(), name: d.name.clone(), sub: Some(shown), badge, fixed: false }
+                })
+                .collect::<Vec<_>>(),
+            selected: cur_id.clone(),
+            new_label: s_new.clone(),
+            duplicate_label: s_dup,
+            delete_label: s_del,
+            hint: s_reorder,
+            can_delete,
+            on_select: move |id: String| {
+                selected.set(id.clone());
+                // Only one offered for the list shown becomes its pick.
+                if settings.read().destinations.iter().any(|d| d.id == id && d.kind.serves(audio)) {
+                    settings.write().set_destination(audio, id.clone());
+                }
+            },
+            on_move: move |(from, over): (String, String)| uis_lvw_move(&mut settings.write().destinations, |d| d.id.as_str(), &from, &over),
+            on_new: move |_| {
+                let d = Destination::new(&s_new, "");
+                selected.set(d.id.clone());
+                settings.write().destinations.push(d);
+            },
+            on_duplicate: move |_| {
+                let src = settings.read().destinations.iter().find(|d| d.id == id_for_dup).cloned();
+                if let Some(mut d) = src {
+                    d.id = preset::new_id();
+                    d.name = format!("{} 2", d.name);
+                    selected.set(d.id.clone());
+                    settings.write().destinations.push(d);
+                }
+            },
+            on_delete: move |_| {
+                settings.write().destinations.retain(|d| d.id != id_for_del);
+                selected.set(settings.read().destinations[0].id.clone());
+                // The one picked in the panel (for either list) may be the one just deleted.
+                for kind in [false, true] {
+                    let first = settings.read().destinations.iter().find(|d| d.kind.serves(kind)).map(|d| d.id.clone());
+                    let gone = !settings.read().destinations.iter().any(|d| d.id == settings.read().destination_id_of(kind));
+                    if let (true, Some(first)) = (gone, first)
+                        && settings.read().one_off(kind).is_none_or(|one| one.id != settings.read().destination_id_of(kind))
+                    {
+                        settings.write().set_destination(kind, first);
                     }
                 }
-                div { class: "uis-lvw-scroll",
-                    for d in dests.iter() {
-                        {
-                            let id = d.id.clone();
-                            let id_down = d.id.clone();
-                            let id_over = d.id.clone();
-                            let active = d.id == cur_id;
-                            let moving = dragging().as_deref() == Some(d.id.as_str());
-                            let shown = if d.folder.trim().is_empty() { s_downloads.clone() } else { d.folder.clone() };
-                            rsx! {
-                                button {
-                                    key: "{d.id}",
-                                    class: match (active, moving) {
-                                        (_, true) => "uis-lvw-item reordering",
-                                        (true, _) => "uis-lvw-item active",
-                                        _ => "uis-lvw-item",
-                                    },
-                                    onpointerdown: move |e| {
-                                        if e.trigger_button() == Some(MouseButton::Primary) {
-                                            dragging.set(Some(id_down.clone()));
-                                        }
-                                    },
-                                    onpointerenter: move |e| {
-                                        let Some(from) = dragging() else { return };
-                                        if !e.held_buttons().contains(MouseButton::Primary) {
-                                            dragging.set(None);
-                                            return;
-                                        }
-                                        reorder(&mut settings.write().destinations, |d| d.id.as_str(), &from, &id_over);
-                                    },
-                                    onpointerup: move |_| dragging.set(None),
-                                    onclick: move |_| {
-                                        selected.set(id.clone());
-                                        settings.write().set_destination(audio, id.clone());
-                                    },
-                                    div { class: "uis-lvw-item-body",
-                                        div { class: "uis-lvw-item-name", "{d.name}" }
-                                        div { class: "uis-lvw-item-sub", "{shown}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                p { class: "uis-hnt", "{s_reorder}" }
-            }
-            div { class: "manager-form",
+            },
+            div { class: "uis-lvw-edit-form",
                 div { class: "uis-fld-labelled",
                     label { class: "uis-fld-labelled-label", "{s_name}" }
                     input {
@@ -488,8 +393,35 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
                     }
                 }
                 div { class: "uis-fld-labelled",
+                    label { class: "uis-fld-labelled-label", "{s_kind}" }
+                    select {
+                        class: "uis-ddn-std",
+                        value: "{kind_value}",
+                        onchange: move |e| {
+                            let kind = match e.value().as_str() {
+                                "video" => Kind::Video,
+                                "audio" => Kind::Audio,
+                                _ => Kind::Both,
+                            };
+                            edit_destination(settings, &id_for_kind, |d| {
+                                d.kind = kind;
+                                // A video has no sets: its sub-folder choice goes with the kind.
+                                if kind == Kind::Video {
+                                    d.set_folder = false;
+                                }
+                            });
+                            // The list is kept with one destination for each of the two lists.
+                            let fixed = destination::repaired(std::mem::take(&mut settings.write().destinations));
+                            settings.write().destinations = fixed;
+                        },
+                        option { value: "both", selected: kind_value == "both", "{s_kind_both}" }
+                        option { value: "video", selected: kind_value == "video", "{s_kind_video}" }
+                        option { value: "audio", selected: kind_value == "audio", "{s_kind_audio}" }
+                    }
+                }
+                div { class: "uis-fld-labelled",
                     label { class: "uis-fld-labelled-label", "{s_folder}" }
-                    div { class: "manager-row",
+                    div { class: "uis-lvw-edit-row",
                         input {
                             class: "uis-txt",
                             value: "{current.folder}",
@@ -527,8 +459,8 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
                             edit_destination(settings, &id_for_pattern, |d| d.pattern = v);
                         },
                     }
-                    div { class: "manager-tokens",
-                        for token in destination::TOKENS {
+                    div { class: "uis-lvw-edit-tokens",
+                        for token in current.kind.tokens() {
                             {
                                 let id = cur_id.clone();
                                 rsx! {
@@ -544,6 +476,7 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
                     }
                     p { class: "uis-hnt", "{s_hint}" }
                 }
+                if sets {
                 div { class: "uis-fld-labelled",
                     label { class: "uis-chk-lbl",
                         input {
@@ -559,7 +492,8 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
                     }
                     p { class: "uis-hnt", "{s_set_hint}" }
                 }
-                if current.set_folder {
+                }
+                if sets && current.set_folder {
                     div { class: "uis-fld-labelled",
                         label { class: "uis-fld-labelled-label", "{s_set_pattern}" }
                         input {
@@ -571,7 +505,7 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
                                 edit_destination(settings, &id_for_set_pattern, |d| d.set_pattern = v);
                             },
                         }
-                        div { class: "manager-tokens",
+                        div { class: "uis-lvw-edit-tokens",
                             for token in destination::SET_TOKENS {
                                 {
                                     let id = cur_id.clone();
@@ -591,7 +525,7 @@ pub fn DestinationEditor(settings: Signal<Settings>, audio: bool) -> Element {
                 }
                 div { class: "uis-fld-labelled",
                     label { class: "uis-fld-labelled-label", "{s_preview}" }
-                    div { class: "manager-example", "{example}" }
+                    div { class: "uis-lvw-edit-example", "{example}" }
                 }
             }
         }
@@ -624,21 +558,21 @@ mod tests {
     }
 }
 
-/// The key of the Settings tab of the traffic sets.
-pub const TRAFFIC: &str = "traffic";
+/// The key of the Settings tab of the bandwidth sets.
+pub const BANDWIDTH: &str = "bandwidth";
 
 /// The limit a set gets when "Unlimited" is unticked: a number to start from, in KB per second.
 const FIRST_LIMIT_KBPS: u32 = 500;
 
-fn edit_traffic(mut settings: Signal<Settings>, id: &str, edit: impl FnOnce(&mut Traffic)) {
+fn edit_bandwidth(mut settings: Signal<Settings>, id: &str, edit: impl FnOnce(&mut Bandwidth)) {
     let mut s = settings.write();
-    if let Some(t) = s.traffics.iter_mut().find(|t| t.id == id) {
+    if let Some(t) = s.bandwidths.iter_mut().find(|t| t.id == id) {
         edit(t);
     }
 }
 
 /// What a set says under its name in the list: its limit and how many download at once.
-fn traffic_summary(set: &Traffic, unlimited: &str, at_once: &str) -> String {
+fn bandwidth_summary(set: &Bandwidth, unlimited: &str, at_once: &str) -> String {
     let limit = match set.limit_kbps {
         Some(k) => format!("{k} KB/s"),
         None => unlimited.to_owned(),
@@ -646,17 +580,16 @@ fn traffic_summary(set: &Traffic, unlimited: &str, at_once: &str) -> String {
     format!("{limit} · {}", at_once.replace("{n}", &set.parallel.to_string()))
 }
 
-/// Settings > Traffic limits: the sets the panel's Traffic drop-down offers, each a limit for all the downloads together and a count of
-/// downloads at once. A list kept like the destinations: new, duplicate, delete, drag to reorder; a click picks the set in the panel too.
+/// Settings > Network: the sets the footer's Bandwidth drop-down offers, each a limit for all the downloads together and a count of
+/// downloads at once. A list kept like the destinations: new, duplicate, delete, drag to reorder; a click picks the set in the footer too.
 #[component]
-pub fn TrafficEditor(settings: Signal<Settings>) -> Element {
-    let mut selected = use_signal(|| settings.read().traffic_id.clone());
-    let mut dragging = use_signal(|| Option::<String>::None);
+pub fn BandwidthEditor(settings: Signal<Settings>) -> Element {
+    let mut selected = use_signal(|| settings.read().bandwidth_id.clone());
 
     let lang = settings.read().lang.clone();
     let t = |key: &str| i18n::t(&lang, key);
 
-    let sets = settings.read().traffics.clone();
+    let sets = settings.read().bandwidths.clone();
     let current = sets.iter().find(|x| x.id == selected()).unwrap_or(&sets[0]).clone();
     let cur_id = current.id.clone();
     let can_delete = sets.len() > 1;
@@ -666,12 +599,12 @@ pub fn TrafficEditor(settings: Signal<Settings>) -> Element {
     let s_dup = t("btnMngDuplicate");
     let s_del = t("btnMngDelete");
     let s_reorder = t("msgMngReorderHint");
-    let s_name = t("lblTrfName");
-    let s_limit = t("lblTrfLimit");
-    let s_unlimited = t("lblTrfUnlimited");
-    let s_limit_hint = t("msgTrfLimitHint");
-    let s_parallel = t("lblTrfParallel");
-    let s_at_once = t("msgTrfAtOnce");
+    let s_name = t("lblBwName");
+    let s_limit = t("lblBwLimit");
+    let s_unlimited = t("lblBwUnlimited");
+    let s_limit_hint = t("msgBwLimitHint");
+    let s_parallel = t("lblBwParallel");
+    let s_at_once = t("msgBwAtOnce");
 
     let id_for_name = cur_id.clone();
     let id_for_unlimited = cur_id.clone();
@@ -681,99 +614,49 @@ pub fn TrafficEditor(settings: Signal<Settings>) -> Element {
     let id_for_del = cur_id.clone();
 
     rsx! {
-        div { class: "manager",
-            div { class: "manager-list uis-lvw-reorder",
-                div { class: "manager-actions",
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_new}",
-                        "aria-label": "{s_new}",
-                        onclick: move |_| {
-                            let set = Traffic::new(&s_new);
-                            selected.set(set.id.clone());
-                            settings.write().traffics.push(set);
-                        },
-                        Icon { width: 14, height: 14, icon: LdPlus }
-                    }
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_dup}",
-                        "aria-label": "{s_dup}",
-                        onclick: move |_| {
-                            let src = settings.read().traffics.iter().find(|x| x.id == id_for_dup).cloned();
-                            if let Some(mut set) = src {
-                                set.id = preset::new_id();
-                                set.name = format!("{} 2", set.name);
-                                selected.set(set.id.clone());
-                                settings.write().traffics.push(set);
-                            }
-                        },
-                        Icon { width: 14, height: 14, icon: LdCopy }
-                    }
-                    button {
-                        class: "uis-btn ico",
-                        title: "{s_del}",
-                        "aria-label": "{s_del}",
-                        disabled: !can_delete,
-                        onclick: move |_| {
-                            settings.write().traffics.retain(|x| x.id != id_for_del);
-                            let first = settings.read().traffics[0].id.clone();
-                            selected.set(first.clone());
-                            // The one picked in the panel may be the one just deleted.
-                            if !settings.read().traffics.iter().any(|x| x.id == settings.read().traffic_id) {
-                                settings.write().traffic_id = first;
-                            }
-                        },
-                        Icon { width: 14, height: 14, icon: LdTrash2 }
-                    }
+        UisLvwEditor {
+            items: sets
+                .iter()
+                .map(|set| {
+                    let summary = bandwidth_summary(set, &s_unlimited, &s_at_once);
+                    UisLvwRow { key: set.id.clone(), name: set.name.clone(), sub: Some(summary), badge: None, fixed: false }
+                })
+                .collect::<Vec<_>>(),
+            selected: cur_id.clone(),
+            new_label: s_new.clone(),
+            duplicate_label: s_dup,
+            delete_label: s_del,
+            hint: s_reorder,
+            can_delete,
+            on_select: move |id: String| {
+                selected.set(id.clone());
+                settings.write().bandwidth_id = id.clone();
+            },
+            on_move: move |(from, over): (String, String)| uis_lvw_move(&mut settings.write().bandwidths, |x| x.id.as_str(), &from, &over),
+            on_new: move |_| {
+                let set = Bandwidth::new(&s_new);
+                selected.set(set.id.clone());
+                settings.write().bandwidths.push(set);
+            },
+            on_duplicate: move |_| {
+                let src = settings.read().bandwidths.iter().find(|x| x.id == id_for_dup).cloned();
+                if let Some(mut set) = src {
+                    set.id = preset::new_id();
+                    set.name = format!("{} 2", set.name);
+                    selected.set(set.id.clone());
+                    settings.write().bandwidths.push(set);
                 }
-                div { class: "uis-lvw-scroll",
-                    for set in sets.iter() {
-                        {
-                            let id = set.id.clone();
-                            let id_down = set.id.clone();
-                            let id_over = set.id.clone();
-                            let active = set.id == cur_id;
-                            let moving = dragging().as_deref() == Some(set.id.as_str());
-                            let summary = traffic_summary(set, &s_unlimited, &s_at_once);
-                            rsx! {
-                                button {
-                                    key: "{set.id}",
-                                    class: match (active, moving) {
-                                        (_, true) => "uis-lvw-item reordering",
-                                        (true, _) => "uis-lvw-item active",
-                                        _ => "uis-lvw-item",
-                                    },
-                                    onpointerdown: move |e| {
-                                        if e.trigger_button() == Some(MouseButton::Primary) {
-                                            dragging.set(Some(id_down.clone()));
-                                        }
-                                    },
-                                    onpointerenter: move |e| {
-                                        let Some(from) = dragging() else { return };
-                                        if !e.held_buttons().contains(MouseButton::Primary) {
-                                            dragging.set(None);
-                                            return;
-                                        }
-                                        reorder(&mut settings.write().traffics, |x| x.id.as_str(), &from, &id_over);
-                                    },
-                                    onpointerup: move |_| dragging.set(None),
-                                    onclick: move |_| {
-                                        selected.set(id.clone());
-                                        settings.write().traffic_id = id.clone();
-                                    },
-                                    div { class: "uis-lvw-item-body",
-                                        div { class: "uis-lvw-item-name", "{set.name}" }
-                                        div { class: "uis-lvw-item-sub", "{summary}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            },
+            on_delete: move |_| {
+                settings.write().bandwidths.retain(|x| x.id != id_for_del);
+                let first = settings.read().bandwidths[0].id.clone();
+                selected.set(first.clone());
+                // The one picked in the panel may be the one just deleted.
+                if !settings.read().bandwidths.iter().any(|x| x.id == settings.read().bandwidth_id) {
+                    settings.write().bandwidth_id = first;
                 }
-                p { class: "uis-hnt", "{s_reorder}" }
-            }
-            div { class: "manager-form",
+            },
+            div { class: "uis-lvw-edit-form",
                 div { class: "uis-fld-labelled",
                     label { class: "uis-fld-labelled-label", "{s_name}" }
                     input {
@@ -781,13 +664,13 @@ pub fn TrafficEditor(settings: Signal<Settings>) -> Element {
                         value: "{current.name}",
                         oninput: move |e| {
                             let v = e.value();
-                            edit_traffic(settings, &id_for_name, |x| x.name = v);
+                            edit_bandwidth(settings, &id_for_name, |x| x.name = v);
                         },
                     }
                 }
                 div { class: "uis-fld-labelled",
                     label { class: "uis-fld-labelled-label", "{s_limit}" }
-                    div { class: "manager-row",
+                    div { class: "uis-lvw-edit-row",
                         label { class: "uis-chk-lbl",
                             input {
                                 r#type: "checkbox",
@@ -795,7 +678,7 @@ pub fn TrafficEditor(settings: Signal<Settings>) -> Element {
                                 checked: unlimited,
                                 onchange: move |e| {
                                     let on = e.checked();
-                                    edit_traffic(settings, &id_for_unlimited, |x| x.limit_kbps = if on { None } else { Some(FIRST_LIMIT_KBPS) });
+                                    edit_bandwidth(settings, &id_for_unlimited, |x| x.limit_kbps = if on { None } else { Some(FIRST_LIMIT_KBPS) });
                                 },
                             }
                             "{s_unlimited}"
@@ -810,7 +693,7 @@ pub fn TrafficEditor(settings: Signal<Settings>) -> Element {
                             disabled: unlimited,
                             on_change: move |v: Option<f64>| {
                                 if let Some(v) = v {
-                                    edit_traffic(settings, &id_for_limit, |x| x.limit_kbps = Some(v.round().max(1.0) as u32));
+                                    edit_bandwidth(settings, &id_for_limit, |x| x.limit_kbps = Some(v.round().max(1.0) as u32));
                                 }
                             },
                         }
@@ -825,10 +708,10 @@ pub fn TrafficEditor(settings: Signal<Settings>) -> Element {
                         value: "{current.parallel}",
                         onchange: move |e| {
                             if let Ok(n) = e.value().parse::<u32>() {
-                                edit_traffic(settings, &id_for_parallel, |x| x.parallel = n.clamp(1, traffic::MAX_PARALLEL));
+                                edit_bandwidth(settings, &id_for_parallel, |x| x.parallel = n.clamp(1, bandwidth::MAX_PARALLEL));
                             }
                         },
-                        for n in 1..=traffic::MAX_PARALLEL {
+                        for n in 1..=bandwidth::MAX_PARALLEL {
                             option { key: "{n}", value: "{n}", selected: n == current.parallel, "{n}" }
                         }
                     }

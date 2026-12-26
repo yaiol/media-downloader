@@ -24,29 +24,23 @@ body {
 .dl-list { padding: 8px 12px; flex: 1; min-height: 0; }
 /* The box of the player, above the list: how tall it is, its padding and its border. What is in it is the catalog's UisPlayer. */
 .dl-player { flex: 0 0 auto; display: flex; flex-direction: column; padding: 10px 12px 6px; border-bottom: 1px solid var(--uis-border); min-height: 0; }
-.dl-player-video { flex: 0 0 55%; min-height: 260px; }
+/* The bar under it drags its height (a flex-basis set by the view); the list always keeps a strip. */
+.dl-player-video { flex: 0 0 55%; min-height: 260px; max-height: calc(100% - 100px); }
 /* The list shown is not the file's own: the player waits out of sight. */
 .dl-player.dl-player-away { display: none; }
 .dl-empty { color: var(--uis-text-mute); margin: 16px 4px; }
 .dl-row { cursor: default; }
-.dl-cover { width: 64px; height: 40px; justify-content: center; color: var(--uis-text-mute); background: var(--uis-bg-row); border-radius: 6px; overflow: hidden; }
 /* A converter's own icon on the button that opens a file in it, at the size of the other row icons. */
 .dl-app-icon { width: 14px; height: 14px; display: block; }
-.dl-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* The languages a video's sound comes in: one catalog badge each, side by side. */
+.dl-langs { display: flex; gap: 4px; flex-shrink: 0; }
+/* The video's own language, the one the site labels original: the accent, as a highlighted row's badge. */
+.dl-lang-original { background: color-mix(in srgb, var(--uis-accent) 18%, transparent); color: var(--uis-accent); }
 .dl-state-ok  { color: var(--uis-ok); }
 .dl-state-err { color: var(--uis-danger); }
 .dl-state-run { color: var(--uis-accent); }
-.dl-error { color: var(--uis-danger); white-space: normal; user-select: text; }
-.dl-bar { height: 4px; margin-top: 6px; background: var(--uis-bg-row); border-radius: 2px; overflow: hidden; }
-.dl-bar-fill { height: 100%; background: var(--uis-accent); }
+/* The speed of the downloads, left of it: digits of one width, so the figure does not shake. */
+.dl-speed { flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .dl-status { font-size: 12px; color: var(--uis-text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 /* The preset editor (Settings > Presets): the list on the left, the options of the selected preset on the right. */
-.manager { display: flex; gap: 24px; align-items: flex-start; height: 100%; min-height: 0; }
-.manager-list { width: 260px; flex-shrink: 0; display: flex; flex-direction: column; gap: 10px; height: 100%; min-height: 0; }
-.manager-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-.manager-form { flex: 1; min-width: 0; max-width: 560px; display: flex; flex-direction: column; gap: 18px; }
-.manager-row { display: flex; gap: 8px; align-items: center; }
-.manager-row > input { flex: 1; min-width: 0; }
-.manager-tokens { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
-.manager-example { font-family: var(--font-mono, monospace); font-size: 12px; opacity: 0.85; word-break: break-all; }

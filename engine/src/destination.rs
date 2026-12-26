@@ -21,11 +21,35 @@ pub const SET_TOKENS: [&str; 4] = ["set", "year", "date", "uploader"];
 /// The sub-folder pattern a destination starts with: the set's title alone, as the app always named it.
 pub const DEFAULT_SET_PATTERN: &str = "{set}";
 
+/// Which list a destination is offered for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Both,
+    Video,
+    Audio,
+}
+
+impl Kind {
+    /// The destination is offered for the audio list (`audio`) or the video list.
+    pub fn serves(self, audio: bool) -> bool {
+        self == Kind::Both || (self == Kind::Audio) == audio
+    }
+
+    /// The names a file pattern may use for this kind: a track number belongs to sound only.
+    pub fn tokens(self) -> impl Iterator<Item = &'static str> {
+        TOKENS.into_iter().filter(move |t| self != Kind::Video || *t != "track")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Destination {
     pub id: String,
     pub name: String,
+    /// The list it is offered for: both, the video list only or the audio list only.
+    pub kind: Kind,
     /// Where the files go; empty = the system Downloads folder.
     pub folder: String,
     /// The file's name inside the folder, without the extension; `/` makes sub-folders.
@@ -38,7 +62,7 @@ pub struct Destination {
 
 impl Default for Destination {
     fn default() -> Self {
-        Self { id: String::new(), name: String::new(), folder: String::new(), pattern: DEFAULT_PATTERN.to_owned(), set_folder: false, set_pattern: DEFAULT_SET_PATTERN.to_owned() }
+        Self { id: String::new(), name: String::new(), kind: Kind::Both, folder: String::new(), pattern: DEFAULT_PATTERN.to_owned(), set_folder: false, set_pattern: DEFAULT_SET_PATTERN.to_owned() }
     }
 }
 
@@ -189,6 +213,11 @@ fn render_step(step: &str) -> String {
 
 /// What a pattern gives for an example video, extension included: the editor's preview. Same steps as `template`.
 pub fn preview(pattern: &str) -> String {
+    preview_as(pattern, "mp4")
+}
+
+/// The same, for a file of the given type (the editor shows a sound's example as an mp3).
+pub fn preview_as(pattern: &str, extension: &str) -> String {
     let sample = |token: &str| match token {
         "title" => "A good song",
         "track" => "03",
@@ -211,9 +240,9 @@ pub fn preview(pattern: &str) -> String {
         steps.push(out);
     }
     if steps.is_empty() {
-        return preview(DEFAULT_PATTERN);
+        return preview_as(DEFAULT_PATTERN, extension);
     }
-    format!("{}.mp4", steps.join("/"))
+    format!("{}.{extension}", steps.join("/"))
 }
 
 /// The list as it should be kept: never empty, no repeated id, no blank name.
@@ -231,8 +260,15 @@ pub fn repaired(list: Vec<Destination>) -> Vec<Destination> {
         }
         out.push(d);
     }
-    if out.is_empty() {
-        out.push(Destination::seeded());
+    // Each list needs a destination to offer: a kind no entry serves gets the default one back.
+    for audio in [false, true] {
+        if !out.iter().any(|d| d.kind.serves(audio)) {
+            let mut d = Destination::seeded();
+            if out.iter().any(|x| x.id == d.id) {
+                d.id = format!("{}-{}", d.id, if audio { "audio" } else { "video" });
+            }
+            out.push(d);
+        }
     }
     out
 }
@@ -281,6 +317,27 @@ mod tests {
         assert_eq!(preview("{uploader}/{title} [{id}]"), "Some Channel/A good song [dQw4w9WgXcQ].mp4");
         assert_eq!(preview("../x/{year}"), "x/2024.mp4");
         assert_eq!(preview(""), preview(DEFAULT_PATTERN));
+    }
+
+    #[test]
+    fn a_kind_is_offered_for_its_own_list_and_a_track_number_is_for_sound_only() {
+        assert!(Kind::Both.serves(false) && Kind::Both.serves(true));
+        assert!(Kind::Video.serves(false) && !Kind::Video.serves(true));
+        assert!(!Kind::Audio.serves(false) && Kind::Audio.serves(true));
+        assert!(!Kind::Video.tokens().any(|t| t == "track"));
+        assert!(Kind::Audio.tokens().any(|t| t == "track") && Kind::Both.tokens().any(|t| t == "track"));
+        assert_eq!(preview_as("{title}", "mp3"), "A good song.mp3");
+    }
+
+    #[test]
+    fn a_list_always_has_a_destination_for_each_kind() {
+        let only_video = Destination { id: "v".into(), name: "V".into(), kind: Kind::Video, ..Destination::default() };
+        let list = repaired(vec![only_video]);
+        assert_eq!(list.len(), 2, "the audio list got the default one");
+        assert!(list.iter().any(|d| d.kind.serves(true)) && list.iter().any(|d| d.kind.serves(false)));
+        let json = serde_json::to_string(&Destination { kind: Kind::Audio, ..Destination::default() }).unwrap();
+        assert!(json.contains("\"audio\""));
+        assert_eq!(serde_json::from_str::<Destination>("{}").unwrap().kind, Kind::Both, "a file from before holds none: both");
     }
 
     #[test]

@@ -16,14 +16,16 @@ use crate::{
     browsers::{needs_login, Signin},
     preset::Preset,
     probe::Item,
+    relay::{self, Pacer, Proxy},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     io::{BufRead, BufReader},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,9 +45,26 @@ pub struct Job {
     pub overwrite: Overwrite,
     /// Tag the file (an audio preset only): `None` = leave the tags alone.
     pub tags: Option<Tags>,
-    /// The speed this download may go at, in bytes per second. The caller leaves it `None`: the runner sets it when the download starts,
-    /// from the total it was given (`Runner::set_rate`) shared between the downloads running then.
-    pub rate: Option<u64>,
+    /// Write the page address into the file's comment, video or sound.
+    pub link: bool,
+    /// Copy a Suno id found in the file's comment into the `YAIOL_AIID` tag.
+    pub aiid: bool,
+    /// Write the page address into a tag of its own, under this name.
+    pub url_tag: Option<crate::aiid::UrlTag>,
+    /// How this download reaches the site. The caller leaves it at its default: the runner sets it when the download starts.
+    pub net: Net,
+}
+
+/// The way a download goes out, which is how the speed limit reaches it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Net {
+    /// As yt-dlp finds it.
+    #[default]
+    Free,
+    /// Through the app's speed relay at this address (`relay`), which holds the limit and may change it at any moment.
+    Relay(String),
+    /// Held by yt-dlp itself to this many bytes per second, fixed for the run: only when there can be no relay.
+    Limit(u64),
 }
 
 /// What a tagged file is given beyond what yt-dlp itself writes (title, artist, genre, date, cover): the album and the track's place in it.
@@ -63,7 +82,7 @@ fn parse_literal(s: &str) -> String {
 
 impl Tags {
     /// The yt-dlp options that tag an audio file. yt-dlp writes the tags itself (`--embed-metadata`), with ONE change: the page address is
-    /// copied into the `purl` tag and then emptied, so it is not written over the file's own `comment` (a SoundCloud file made with Suno
+    /// emptied, so it writes neither its `purl` tag nor a `comment` over the file's own (the app's own settings write the address) (a SoundCloud file made with Suno
     /// carries its id there). A tag whose source is empty is not written, and the file keeps its own. It happens at the `post_process`
     /// stage, just before the tags are written, so nothing else yt-dlp does is affected. The comment is settled afterwards by
     /// `aiid::finish`, which reads what the file kept. An opus has no comment field: ffmpeg stores the comment as `DESCRIPTION`, the same
@@ -71,7 +90,7 @@ impl Tags {
     /// `opus` is also true when the format is the site's own (`AudioFormat::Best`), because that file may be an opus.
     pub fn args(&self, opus: bool) -> Vec<String> {
         let mut a: Vec<String> = ["--embed-metadata", "--embed-thumbnail"].iter().map(|s| (*s).to_owned()).collect();
-        let mut rules = vec!["post_process:%(webpage_url)s:%(meta_purl)s", "post_process::(?P<webpage_url>)"];
+        let mut rules = vec!["post_process::(?P<webpage_url>)"];
         if opus {
             rules.push("post_process::(?P<description>)");
         }
@@ -100,8 +119,17 @@ pub struct Tools {
     pub deno: Option<PathBuf>,
 }
 
+/// Which half of a video is coming in, when the site serves the picture and the sound as two files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Video,
+    Audio,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Progress {
+    /// `None` when the file holds both, or the site does not say.
+    pub part: Option<Part>,
     /// 0..=1 of the file being fetched now (a video and its sound are two files, so it starts again once).
     pub fraction: Option<f32>,
     /// Bytes a second.
@@ -136,24 +164,70 @@ struct Shared {
     status: HashMap<u64, JobStatus>,
     order: Vec<u64>,
     queue: VecDeque<u64>,
-    workers: usize,
+    /// The workers of each list (`[video, audio]`): each list has its own places.
+    workers: [usize; 2],
+    /// How many download at once, in EACH list.
     parallel: usize,
-    /// All the downloads together, in bytes per second; `None` = unlimited.
-    rate: Option<u64>,
     tools: Option<Tools>,
     pids: HashMap<u64, u32>,
     cancelled: HashSet<u64>,
-    /// Since when the downloads are paused (frozen); `None` = not paused.
-    paused: Option<std::time::Instant>,
+    /// Since when each list (`[video, audio]`) is paused (its downloads frozen); `None` = not paused.
+    paused: [Option<std::time::Instant>; 2],
     /// Jobs whose process was thawed after a pause: if one of them then fails, it is started once more.
     thawed: HashSet<u64>,
     /// Jobs whose frozen process was killed because the pause was long: they are started again, not failed.
     restart: HashSet<u64>,
 }
 
+impl Shared {
+    /// The list a job belongs to: 0 = video, 1 = audio (what its preset makes).
+    fn list(&self, id: u64) -> usize {
+        usize::from(self.jobs.get(&id).is_some_and(|j| j.preset.is_audio()))
+    }
+
+    /// Does this list have a download running or waiting?
+    fn active(&self, list: usize) -> bool {
+        self.status.iter().any(|(id, st)| st.is_active() && self.list(*id) == list)
+    }
+
+    /// Take the places of the workers that can be added to a list now (a free place and a job that may start); the caller starts them.
+    fn hire(&mut self, list: usize) -> usize {
+        if self.paused[list].is_some() {
+            return 0;
+        }
+        let waiting = self.queue.iter().filter(|id| self.list(**id) == list).count();
+        let more = self.parallel.saturating_sub(self.workers[list]).min(waiting);
+        self.workers[list] += more;
+        more
+    }
+}
+
 /// A pause longer than this is not thawed: a server drops a connection that sat idle, so the frozen download is killed and started
 /// again (yt-dlp carries on from the part of the file it already has).
 pub const LONG_PAUSE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The speed of a count of bytes that only grows: what arrived over the last second or so, worked out once a second so that the
+/// figure can be read.
+#[derive(Default)]
+struct Meter {
+    since: Option<(Instant, u64)>,
+    speed: u64,
+}
+
+impl Meter {
+    fn read(&mut self, total: u64, now: Instant) -> u64 {
+        let Some((then, before)) = self.since else {
+            self.since = Some((now, total));
+            return 0;
+        };
+        let spent = now.duration_since(then);
+        if spent >= Duration::from_secs(1) {
+            self.speed = (total.saturating_sub(before) as f64 / spent.as_secs_f64()) as u64;
+            self.since = Some((now, total));
+        }
+        self.speed
+    }
+}
 
 #[derive(Default)]
 struct Gate {
@@ -171,6 +245,8 @@ struct Login {
     worked: Option<String>,
     /// A cookies file the user picked; tried before any browser, whether or not the browsers are on.
     file: Option<PathBuf>,
+    /// The browser extension that hands over fresh cookies; asked first, when it is there.
+    link: Option<Arc<crate::cookie_link::Link>>,
 }
 
 #[derive(Clone)]
@@ -178,6 +254,10 @@ pub struct Runner {
     shared: Arc<Mutex<Shared>>,
     gate: Arc<Mutex<Gate>>,
     login: Arc<Mutex<Login>>,
+    /// The speed all the downloads share, and the relay that keeps them to it (started with the first download; `None` = none).
+    pacer: Arc<Pacer>,
+    meter: Arc<Mutex<Meter>>,
+    relay: Arc<OnceLock<Option<String>>>,
     updater: Updater,
 }
 
@@ -186,7 +266,13 @@ enum Failure {
     Error(String),
 }
 
-/// How many lookups are asking a site right now. A download does not start while there is one: a site asked by both at once answers 403.
+/// A site that refuses (403) to be asked about a link while its files are being fetched: SoundCloud. A lookup of one waits for its
+/// downloads, and its downloads wait for the lookup; every other site is looked up while downloads run.
+pub fn one_at_a_time(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("soundcloud.com")
+}
+
+/// How many such lookups are asking their site right now. A download does not start while there is one.
 static LOOKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A lookup is under way for as long as this lives.
@@ -211,7 +297,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Runner {
     pub fn new(updater: Updater) -> Runner {
-        Runner { shared: Arc::new(Mutex::new(Shared { parallel: 2, ..Shared::default() })), gate: Arc::new(Mutex::new(Gate::default())), login: Arc::new(Mutex::new(Login::default())), updater }
+        Runner { shared: Arc::new(Mutex::new(Shared { parallel: 2, ..Shared::default() })), gate: Arc::new(Mutex::new(Gate::default())), login: Arc::new(Mutex::new(Login::default())), pacer: Arc::default(), meter: Arc::default(), relay: Arc::default(), updater }
     }
 
     /// The programs, once they are installed (and again after an update); `None` while they are not.
@@ -237,6 +323,26 @@ impl Runner {
     /// The cookies file the user picked, if any (`None` or a file that is gone = none). Tried before the browsers.
     pub fn set_cookies_file(&self, file: Option<PathBuf>) {
         lock(&self.login).file = file;
+    }
+
+    /// The link to the browser extension that hands over fresh cookies (see `cookie_link`).
+    pub fn set_cookie_link(&self, link: Arc<crate::cookie_link::Link>) {
+        lock(&self.login).link = Some(link);
+    }
+
+    /// What the window shows of the browser extension that hands over cookies: off, checking or on.
+    pub fn bridge(&self) -> crate::cookie_link::Bridge {
+        lock(&self.login).link.as_ref().map_or(crate::cookie_link::Bridge::Off, |l| l.state())
+    }
+
+    /// The sign-ins to try for `url`: fresh cookies from the browser extension when it is there (the guard keeps their file for as
+    /// long as it lives), then `login_order`.
+    fn sign_ins(&self, url: &str) -> (Option<crate::cookie_link::Fresh>, Vec<Signin>) {
+        let link = lock(&self.login).link.clone();
+        let fresh = link.and_then(|l| l.ask(url));
+        let mut order: Vec<Signin> = fresh.iter().map(|f| Signin::File(f.path().to_owned())).collect();
+        order.extend(self.login_order());
+        (fresh, order)
     }
 
     /// The sign-ins to try: the cookies file first, then the browsers, the one that worked last first. Empty when there is nothing to try.
@@ -265,7 +371,7 @@ impl Runner {
     pub fn lookup(&self, ytdlp: &std::path::Path, url: &str, progress: &crate::probe::Progress) -> Result<Vec<Item>, String> {
         static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let _looking = Looking::begin();
+        let _looking = one_at_a_time(url).then(Looking::begin);
         let deno = lock(&self.shared).tools.as_ref().and_then(|t| t.deno.clone());
         progress.start();
         let first = crate::probe::probe(ytdlp, deno.as_deref(), url, None, Some(progress));
@@ -273,7 +379,8 @@ impl Runner {
         if !needs_login(reason) {
             return first;
         }
-        for signin in self.login_order() {
+        let (_fresh, order) = self.sign_ins(url);
+        for signin in order {
             if let Ok(items) = crate::probe::probe(ytdlp, deno.as_deref(), url, Some(&signin), Some(progress)) {
                 self.login_worked(&signin);
                 return Ok(items);
@@ -282,20 +389,80 @@ impl Runner {
         first
     }
 
-    /// How many download at once.
+    /// How many download at once. Raised while downloads wait, more start now; lowered, the ones running go on and no other starts
+    /// until the count fits.
     pub fn set_parallel(&self, n: usize) {
         lock(&self.shared).parallel = n.max(1);
+        self.staff();
     }
 
-    /// How fast all the downloads may go together, in bytes per second (`None` = no limit). It is shared between the downloads running when
-    /// each one starts, so a change reaches the downloads that start after it, not the ones already going.
+    /// Start the workers there is room and work for.
+    fn staff(&self) {
+        for list in 0..2 {
+            let more = lock(&self.shared).hire(list);
+            for _ in 0..more {
+                let this = self.clone();
+                std::thread::spawn(move || this.work(list));
+            }
+        }
+    }
+
+    /// How fast all the downloads may go together, in bytes per second (`None` = no limit). It holds at once, for the downloads
+    /// already running too.
     pub fn set_rate(&self, total: Option<u64>) {
-        lock(&self.shared).rate = total;
+        self.pacer.set_rate(total);
+    }
+
+    /// How fast the downloads are going together, in bytes per second; `None` when none is running. Counted by the relay, or, where
+    /// there is none, added up from what each yt-dlp says of itself. Meant to be asked again and again.
+    pub fn speed(&self) -> Option<u64> {
+        let said = {
+            let s = lock(&self.shared);
+            let mut running = s.status.values().filter_map(|st| match st {
+                JobStatus::Running(p) => Some(p.speed.unwrap_or(0)),
+                _ => None,
+            });
+            running.next().map(|first| first + running.sum::<u64>())
+        };
+        let mut meter = lock(&self.meter);
+        let Some(said) = said else {
+            *meter = Meter::default();
+            return None;
+        };
+        match self.relay.get() {
+            Some(Some(_)) => Some(meter.read(self.pacer.moved(), Instant::now())),
+            _ => Some(said),
+        }
+    }
+
+    /// The way the next run of yt-dlp goes out: through the relay, started here the first time. Where there can be none (the computer
+    /// uses a proxy the relay cannot speak to, or no port could be opened) yt-dlp is left to hold its equal part of the limit itself.
+    fn net(&self) -> Net {
+        let relay = self.relay.get_or_init(|| {
+            let upstream = match relay::system_proxy() {
+                Proxy::None => None,
+                Proxy::Through(u) => Some(u),
+                Proxy::Other => {
+                    crate::log::error("speed relay", "the computer's proxy is not an http one: downloads go out without the relay");
+                    return None;
+                }
+            };
+            relay::start(Arc::clone(&self.pacer), upstream).map_err(|e| crate::log::error("speed relay", &e.to_string())).ok()
+        });
+        if let Some(address) = relay {
+            return Net::Relay(address.clone());
+        }
+        // As many as can run together: the number at once, in each list that is downloading.
+        let parallel = {
+            let s = lock(&self.shared);
+            (s.parallel * (0..2).filter(|&list| s.active(list)).count().max(1)) as u64
+        };
+        self.pacer.rate().map_or(Net::Free, |total| Net::Limit((total / parallel.max(1)).max(crate::bandwidth::KB)))
     }
 
     /// Queue a job and start working if a place is free. Returns the job's number.
     pub fn submit(&self, job: Job) -> u64 {
-        let start_worker = {
+        let id = {
             let mut s = lock(&self.shared);
             s.next_id += 1;
             let id = s.next_id;
@@ -303,17 +470,10 @@ impl Runner {
             s.status.insert(id, JobStatus::Queued);
             s.order.push(id);
             s.queue.push_back(id);
-            let start = s.workers < s.parallel;
-            if start {
-                s.workers += 1;
-            }
-            (id, start)
+            id
         };
-        if start_worker.1 {
-            let this = self.clone();
-            std::thread::spawn(move || this.work());
-        }
-        start_worker.0
+        self.staff();
+        id
     }
 
     pub fn snapshot(&self) -> Vec<(u64, JobStatus)> {
@@ -346,28 +506,36 @@ impl Runner {
         }
     }
 
-    /// Freeze every download that runs (and keep the waiting ones from starting) until `resume`.
-    pub fn pause(&self) {
-        let mut s = lock(&self.shared);
-        if s.paused.is_some() || !s.status.values().any(JobStatus::is_active) {
-            return;
+    /// Freeze every download of one list that runs (and keep its waiting ones from starting) until `resume`. The other list is
+    /// left alone.
+    pub fn pause(&self, audio: bool) {
+        {
+            let mut s = lock(&self.shared);
+            let list = usize::from(audio);
+            if s.paused[list].is_some() || !s.active(list) {
+                return;
+            }
+            s.paused[list] = Some(std::time::Instant::now());
+            for (id, pid) in &s.pids {
+                if s.list(*id) == list {
+                    crate::freeze::freeze(*pid);
+                }
+            }
         }
-        s.paused = Some(std::time::Instant::now());
-        for pid in s.pids.values() {
-            crate::freeze::freeze(*pid);
-        }
+        self.staff();
     }
 
     /// Carry on after a pause: the frozen downloads run again, unless the pause was long (see `LONG_PAUSE`): those are started again.
-    pub fn resume(&self) {
-        self.resume_after(LONG_PAUSE);
+    pub fn resume(&self, audio: bool) {
+        self.resume_after(audio, LONG_PAUSE);
     }
 
-    fn resume_after(&self, long: std::time::Duration) {
+    fn resume_after(&self, audio: bool, long: std::time::Duration) {
         let mut s = lock(&self.shared);
-        let Some(since) = s.paused.take() else { return };
+        let list = usize::from(audio);
+        let Some(since) = s.paused[list].take() else { return };
         let restart = since.elapsed() > long;
-        let running: Vec<(u64, u32)> = s.pids.iter().map(|(id, pid)| (*id, *pid)).collect();
+        let running: Vec<(u64, u32)> = s.pids.iter().filter(|(id, _)| s.list(**id) == list).map(|(id, pid)| (*id, *pid)).collect();
         for (id, pid) in running {
             if restart {
                 // Marked first: the process ending is what the job reads as the cue to start again.
@@ -378,18 +546,30 @@ impl Runner {
                 s.thawed.insert(id);
             }
         }
+        drop(s);
+        self.staff();
     }
 
-    pub fn is_paused(&self) -> bool {
-        lock(&self.shared).paused.is_some()
+    pub fn is_paused(&self, audio: bool) -> bool {
+        lock(&self.shared).paused[usize::from(audio)].is_some()
     }
 
-    pub fn cancel_all(&self) {
-        lock(&self.shared).paused = None;
-        let ids: Vec<u64> = lock(&self.shared).status.iter().filter(|(_, st)| st.is_active()).map(|(id, _)| *id).collect();
+    /// Stop every download of one list; the other goes on.
+    pub fn cancel_list(&self, audio: bool) {
+        let list = usize::from(audio);
+        let ids: Vec<u64> = {
+            let mut s = lock(&self.shared);
+            s.paused[list] = None;
+            s.status.iter().filter(|(id, st)| st.is_active() && s.list(**id) == list).map(|(id, _)| *id).collect()
+        };
         for id in ids {
             self.cancel(id);
         }
+    }
+
+    pub fn cancel_all(&self) {
+        self.cancel_list(false);
+        self.cancel_list(true);
     }
 
     /// Forget a job that is over (a row was removed from the list). A job still running is left alone.
@@ -404,21 +584,28 @@ impl Runner {
         s.order.retain(|o| *o != id);
     }
 
-    fn work(&self) {
+    fn work(&self, list: usize) {
         loop {
-            // A job waits (it stays "Queued") for the lookups under way to end.
-            while LOOKING.load(std::sync::atomic::Ordering::SeqCst) > 0 || self.is_paused() {
+            // A job waits (it stays "Queued") for a SoundCloud lookup under way to end (see `one_at_a_time`).
+            while LOOKING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             let next = {
                 let mut s = lock(&self.shared);
-                match s.queue.pop_front() {
+                // The count was lowered: this place is given up, and the ones left take the queue.
+                if s.workers[list] > s.parallel {
+                    s.workers[list] -= 1;
+                    return;
+                }
+                // The first job of this worker's list; none while it is paused.
+                let at = if s.paused[list].is_some() { None } else { s.queue.iter().position(|id| s.list(*id) == list) };
+                match at.and_then(|at| s.queue.remove(at)) {
                     Some(id) => {
                         s.status.insert(id, JobStatus::Running(Progress::default()));
                         Some(id)
                     }
                     None => {
-                        s.workers -= 1;
+                        s.workers[list] -= 1;
                         None
                     }
                 }
@@ -427,7 +614,7 @@ impl Runner {
                 // The batch is over when nothing is queued and nobody works: the next failure may ask for an update again.
                 let over = {
                     let s = lock(&self.shared);
-                    s.workers == 0 && s.queue.is_empty()
+                    s.workers == [0, 0] && s.queue.is_empty()
                 };
                 if over {
                     lock(&self.gate).tried = false;
@@ -441,11 +628,9 @@ impl Runner {
     fn execute(&self, id: u64) {
         let (job, tools) = {
             let s = lock(&self.shared);
-            // This job is already "running": it counts with the others that run now and the ones waiting for a place.
-            let running = s.status.values().filter(|st| matches!(st, JobStatus::Running(_))).count();
-            let rate = s.rate.map(|total| share(total, running + s.queue.len(), s.parallel));
-            (s.jobs.get(&id).cloned().map(|j| Job { rate, ..j }), s.tools.clone())
+            (s.jobs.get(&id).cloned(), s.tools.clone())
         };
+        let job = job.map(|j| Job { net: self.net(), ..j });
         let (Some(job), Some(tools)) = (job, tools) else {
             self.finish(id, Err(Failure::Error("yt-dlp is not installed".to_owned())));
             return;
@@ -472,7 +657,8 @@ impl Runner {
     /// A job failed because the site wants a signed-in visitor: try each browser's login in turn. `None` when it is off or none worked,
     /// so the caller keeps the real error.
     fn retry_with_login(&self, id: u64, job: &Job, tools: &Tools) -> Option<Result<Option<PathBuf>, Failure>> {
-        for signin in self.login_order() {
+        let (_fresh, order) = self.sign_ins(&job.url);
+        for signin in order {
             match self.run(id, job, tools, Some(&signin)) {
                 Ok(path) => {
                     self.login_worked(&signin);
@@ -528,9 +714,11 @@ impl Runner {
             Err(Failure::Error(e)) => JobStatus::Failed(e),
         };
         s.status.insert(id, status);
-        // The last download is over: nothing is left to hold.
-        if !s.status.values().any(JobStatus::is_active) {
-            s.paused = None;
+        // The last download of a list is over: nothing of it is left to hold.
+        for list in 0..2 {
+            if !s.active(list) {
+                s.paused[list] = None;
+            }
         }
     }
 
@@ -549,8 +737,8 @@ impl Runner {
         {
             let mut s = lock(&self.shared);
             s.pids.insert(id, child.id());
-            // Started while the downloads are paused (a worker was between the check and the start): it is born frozen.
-            if s.paused.is_some() {
+            // Started while its list is paused (a worker was between the check and the start): it is born frozen.
+            if s.paused[s.list(id)].is_some() {
                 crate::freeze::freeze(child.id());
             }
             // Cancelled between the check and the start: the process is already ours to stop.
@@ -589,16 +777,35 @@ impl Runner {
         }
         let status = child.wait().map_err(|e| Failure::Error(e.to_string()))?;
         let said = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+        remove_empty(&work_dir(&job.folder));
         if lock(&self.shared).cancelled.contains(&id) {
             return Err(Failure::Cancelled);
         }
         if status.success() {
-            // The comment was left alone by yt-dlp: a Suno id in it goes to YAIOL_AIID, any other comment becomes the page address.
-            // A failure here never fails the download: the file is there, as yt-dlp left it, and the log says what happened.
-            if let (Some(_), true, Some(file)) = (&job.tags, job.preset.is_audio(), &path) {
-                if let Err(e) = crate::aiid::finish(file, &job.url) {
+            // The comment was left alone by yt-dlp: a Suno id in it goes to YAIOL_AIID, and the page address goes into
+            // the comment when asked for. A failure here never fails the download: the file is there, as yt-dlp left it, and the log
+            // says what happened.
+            if let Some(file) = &path {
+                let marks = crate::aiid::Marks { comment: job.link.then_some(job.url.as_str()), url_tag: job.url_tag.map(|t| (t, job.url.as_str())), move_id: job.aiid };
+                // What ffmpeg is asked to write where the tag library cannot.
+                let written: Vec<(&str, &str)> = marks.comment.map(|c| ("comment", c)).into_iter().chain(marks.url_tag.map(|(t, u)| (t.name(), u))).collect();
+                let done = if crate::aiid::handles(file) {
+                    if job.aiid || !written.is_empty() {
+                        crate::aiid::finish(file, marks).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    match crate::ffmpeg::locate(tools.ffmpeg_dir.as_deref()) {
+                        _ if written.is_empty() => Ok(()),
+                        Some(ffmpeg) => crate::aiid::remux(&ffmpeg, file, &written, &work_dir(&job.folder)),
+                        None => Err("ffmpeg is not installed: the tags were not written".to_owned()),
+                    }
+                };
+                if let Err(e) = done {
                     crate::log::error("tags", &format!("{}: {e}", file.display()));
                 }
+                remove_empty(&work_dir(&job.folder));
             }
             return Ok(path);
         }
@@ -624,14 +831,53 @@ fn kill_tree(pid: u32) {
     }
 }
 
-/// Every argument of one yt-dlp run. The program's own config files are ignored, so a machine's setup cannot change what a job does.
-/// What one download may use of a `total` (bytes per second) when `active` downloads are running or waiting and at most `parallel` run at once:
-/// an equal part of the total, never less than 1 KB/s.
-pub fn share(total: u64, active: usize, parallel: usize) -> u64 {
-    let at_once = active.min(parallel).max(1) as u64;
-    (total / at_once).max(crate::traffic::KB)
+/// The sub-folder of a destination on another disk than the system's that holds the working files while they are written.
+const WORK_FOLDER: &str = "_downloading";
+
+/// Where yt-dlp writes the working files of a download into `folder`. On the system's disk: the system's temporary folder, one
+/// sub-folder per destination (so two destinations never share a half-written file, and a retry finds its own). On another disk: a
+/// folder inside the destination, so that finishing is a move and not a copy of the whole file. The same for every run of a job,
+/// which is what lets a download carry on from its `.part` file.
+pub fn work_dir(folder: &Path) -> PathBuf {
+    let system = std::env::temp_dir();
+    if !same_disk(folder, &system) {
+        return folder.join(WORK_FOLDER);
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(folder, &mut hasher);
+    system.join("yaiol-media-downloader").join(format!("{:016x}", std::hash::Hasher::finish(&hasher)))
 }
 
+/// Both paths are on one disk: the same drive letter or share.
+#[cfg(windows)]
+fn same_disk(a: &Path, b: &Path) -> bool {
+    let drive = |p: &Path| match p.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => Some(prefix.as_os_str().to_ascii_lowercase()),
+        _ => None,
+    };
+    drive(a).is_some() && drive(a) == drive(b)
+}
+
+/// Both paths are on one disk: the same device, asked of the nearest folder of each that exists.
+#[cfg(not(windows))]
+fn same_disk(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| p.ancestors().find_map(|p| std::fs::metadata(p).ok()).map(|m| m.dev());
+    device(a).is_some() && device(a) == device(b)
+}
+
+/// Removes the working folder of a finished run, and the folders inside it, as far as they are empty: what a stopped or failed
+/// download left stays, for the retry.
+fn remove_empty(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Every argument of one yt-dlp run. The program's own config files are ignored, so a machine's setup cannot change what a job does.
 pub fn build_args(job: &Job, tools: &Tools, signin: Option<&Signin>) -> Vec<OsString> {
     // The cache is yt-dlp's own folder beside it: the default one (the user's home) may be unwritable.
     let mut a: Vec<OsString> = vec![OsString::from("--ignore-config"), OsString::from("--cache-dir"), crate::ytdlp::cache_dir(&tools.ytdlp).into_os_string()];
@@ -645,7 +891,7 @@ pub fn build_args(job: &Job, tools: &Tools, signin: Option<&Signin>) -> Vec<OsSt
     push("utf-8");
     push("--progress");
     push("--progress-template");
-    push("download:MDPROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s");
+    push("download:MDPROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s %(info.vcodec)s %(info.acodec)s");
     // Where the finished file ended up. --print stops yt-dlp from downloading unless told otherwise.
     push("--print");
     push("after_move:FILE:%(filepath)s");
@@ -664,12 +910,17 @@ pub fn build_args(job: &Job, tools: &Tools, signin: Option<&Signin>) -> Vec<OsSt
     if let (Some(tags), true) = (&job.tags, job.preset.is_audio()) {
         a.extend(tags.args(matches!(job.preset.mode, crate::preset::Mode::Audio { format: crate::preset::AudioFormat::Opus | crate::preset::AudioFormat::Best })).into_iter().map(OsString::from));
     }
-    if let Some(rate) = job.rate {
-        a.push(OsString::from("--limit-rate"));
-        a.push(OsString::from(rate.to_string()));
+    match &job.net {
+        Net::Free => {}
+        Net::Relay(address) => a.extend([OsString::from("--proxy"), OsString::from(address)]),
+        Net::Limit(rate) => a.extend([OsString::from("--limit-rate"), OsString::from(rate.to_string())]),
     }
     a.push(OsString::from("-P"));
     a.push(job.folder.clone().into_os_string());
+    // The working files (.part, .ytdl, the pieces) are not written among the user's files: only the finished file is moved there.
+    let mut temp = OsString::from("temp:");
+    temp.push(work_dir(&job.folder));
+    a.extend([OsString::from("-P"), temp]);
     if let Some(dir) = &tools.ffmpeg_dir {
         a.push(OsString::from("--ffmpeg-location"));
         a.push(dir.clone().into_os_string());
@@ -689,7 +940,8 @@ fn lossy_lines<R: std::io::Read>(from: R) -> impl Iterator<Item = String> {
     BufReader::new(from).split(b'\n').map_while(Result::ok).map(|b| String::from_utf8_lossy(&b).trim_end_matches('\r').to_owned())
 }
 
-/// One line of the progress template: `MDPROG <downloaded> <total> <estimated total> <speed> <eta>`, `NA` for what is not known.
+/// One line of the progress template: `MDPROG <downloaded> <total> <estimated total> <speed> <eta> <video codec> <audio codec>`, `NA` for what is not known and
+/// `none` for a codec the file does not hold.
 pub fn parse_progress(line: &str) -> Option<Progress> {
     let rest = line.strip_prefix("MDPROG ")?;
     let f: Vec<&str> = rest.split_whitespace().collect();
@@ -699,7 +951,13 @@ pub fn parse_progress(line: &str) -> Option<Progress> {
         (Some(done), Some(total)) => Some((done / total).clamp(0.0, 1.0) as f32),
         _ => None,
     };
-    Some(Progress { fraction, speed: num(3).map(|v| v as u64), eta: num(4).map(|v| v as u64) })
+    // Only a plain "none" says a file holds one half: an unknown codec says nothing.
+    let part = match (f.get(5).copied(), f.get(6).copied()) {
+        (Some("none"), Some(audio)) if audio != "none" => Some(Part::Audio),
+        (Some(video), Some("none")) if video != "none" => Some(Part::Video),
+        _ => None,
+    };
+    Some(Progress { part, fraction, speed: num(3).map(|v| v as u64), eta: num(4).map(|v| v as u64) })
 }
 
 #[cfg(test)]
@@ -707,6 +965,23 @@ mod tests {
     use super::*;
     use crate::preset::seeded;
     use std::{fs, path::Path, sync::atomic::{AtomicUsize, Ordering}, time::{Duration, Instant}};
+
+    #[test]
+    fn the_working_files_go_to_the_system_temporary_folder_only_from_its_own_disk() {
+        let near = std::env::temp_dir().join("a destination");
+        let dir = work_dir(&near);
+        assert!(dir.starts_with(std::env::temp_dir().join("yaiol-media-downloader")), "{dir:?}");
+        assert_eq!(dir, work_dir(&near), "a retry finds its own files");
+        assert_ne!(dir, work_dir(&std::env::temp_dir().join("another")));
+        #[cfg(windows)]
+        assert_eq!(work_dir(Path::new(r"\\server\share\music")), Path::new(r"\\server\share\music").join(WORK_FOLDER));
+        let root = std::env::temp_dir().join(format!("mdld-empty-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub/deeper")).unwrap();
+        std::fs::write(root.join("sub/kept.part"), "x").unwrap();
+        remove_empty(&root);
+        assert!(root.join("sub/kept.part").is_file() && !root.join("sub/deeper").exists(), "only what is empty goes");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_line_that_is_not_utf8_does_not_end_the_output() {
@@ -732,6 +1007,9 @@ mod tests {
         assert_eq!((p.fraction, p.speed, p.eta), (Some(0.5), None, None), "the estimate stands in for the total");
         let p = parse_progress("MDPROG NA NA NA NA NA").unwrap();
         assert_eq!(p, Progress::default());
+        let part = |codecs: &str| parse_progress(&format!("MDPROG 1 2 NA NA NA {codecs}")).unwrap().part;
+        assert_eq!((part("vp09.00.40.08 none"), part("none opus")), (Some(Part::Video), Some(Part::Audio)), "the two halves of a video");
+        assert_eq!((part("avc1 mp4a"), part("NA NA"), part("none none")), (None, None, None), "one file with both, or nothing said");
         assert_eq!(parse_progress("[download] 50%").unwrap_or_default(), Progress::default());
         assert!(parse_progress("[download] 50%").is_none());
         assert_eq!(parse_progress("MDPROG 900 600 NA 1 1").unwrap().fraction, Some(1.0), "never above the whole");
@@ -739,12 +1017,13 @@ mod tests {
 
     #[test]
     fn the_command_ignores_the_machines_config_and_ends_with_the_link() {
-        let job = Job { url: "https://example.test/v".into(), preset: seeded(false).remove(0), folder: PathBuf::from("out dir"), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, rate: None };
+        let job = Job { url: "https://example.test/v".into(), preset: seeded(false).remove(0), folder: PathBuf::from("out dir"), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, link: false, aiid: false, url_tag: None, net: Net::Free };
         let tools = Tools { ytdlp: PathBuf::from("yt-dlp"), ffmpeg_dir: Some(PathBuf::from("ff")), deno: None };
         let a: Vec<String> = build_args(&job, &tools, None).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         assert_eq!(a[0], "--ignore-config");
         assert_eq!(&a[a.len() - 2..], ["--", "https://example.test/v"], "a link is never read as an option");
         assert!(a.windows(2).any(|w| w == ["-P", "out dir"]));
+        assert!(a.windows(2).any(|w| w[0] == "-P" && w[1].starts_with("temp:")), "the working files go elsewhere");
         assert!(a.windows(2).any(|w| w == ["--ffmpeg-location", "ff"]));
         assert!(a.contains(&"--no-overwrites".to_owned()));
         let over = Job { overwrite: Overwrite::Replace, ..job };
@@ -754,7 +1033,7 @@ mod tests {
 
     #[test]
     fn yt_dlp_is_given_the_installed_deno_and_nothing_when_there_is_none() {
-        let job = Job { url: "https://example.test/v".into(), preset: seeded(false).remove(0), folder: PathBuf::from("out"), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, rate: None };
+        let job = Job { url: "https://example.test/v".into(), preset: seeded(false).remove(0), folder: PathBuf::from("out"), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, link: false, aiid: false, url_tag: None, net: Net::Free };
         let without = Tools { ytdlp: PathBuf::from("yt-dlp"), ffmpeg_dir: None, deno: None };
         let a: Vec<String> = build_args(&job, &without, None).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         assert!(!a.contains(&"--js-runtimes".to_owned()));
@@ -787,25 +1066,78 @@ mod tests {
     }
 
     #[test]
-    fn the_total_is_shared_between_the_downloads_that_run_together() {
-        assert_eq!(share(512_000, 2, 2), 256_000);
-        assert_eq!(share(512_000, 1, 2), 512_000, "one download alone gets all of it");
-        assert_eq!(share(512_000, 5, 2), 256_000, "no more than the places that run at once");
-        assert_eq!(share(1500, 2, 2), 1024, "never less than a KB a second");
+    fn the_speed_is_what_arrived_over_the_last_second() {
+        let (mut meter, start) = (Meter::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(meter.read(5_000, at(0)), 0, "what came before the first look does not count");
+        assert_eq!(meter.read(6_000, at(400)), 0, "not yet a second");
+        assert_eq!(meter.read(7_000, at(1000)), 2_000);
+        assert_eq!(meter.read(9_000, at(1500)), 2_000, "the figure holds until the next second");
+        assert_eq!(meter.read(7_000, at(2000)), 0, "nothing arrived");
     }
 
     #[test]
-    fn a_limited_download_asks_yt_dlp_for_its_rate() {
+    fn yt_dlp_is_sent_through_the_relay_or_given_its_part_of_the_limit() {
         let tools = Tools { ytdlp: PathBuf::from("y"), ffmpeg_dir: None, deno: None };
-        let words = |rate: Option<u64>| -> Vec<String> { build_args(&Job { rate, ..job() }, &tools, None).iter().map(|s| s.to_string_lossy().into_owned()).collect() };
-        let at = words(Some(256_000));
-        let i = at.iter().position(|w| w == "--limit-rate").expect("the option is there");
-        assert_eq!(at[i + 1], "256000");
-        assert!(!words(None).iter().any(|w| w == "--limit-rate"));
+        let words = |net: Net| -> Vec<String> { build_args(&Job { net, ..job() }, &tools, None).iter().map(|s| s.to_string_lossy().into_owned()).collect() };
+        let relayed = words(Net::Relay("http://127.0.0.1:5".to_owned()));
+        assert!(relayed.windows(2).any(|w| w == ["--proxy", "http://127.0.0.1:5"]) && !relayed.iter().any(|w| w == "--limit-rate"));
+        assert!(words(Net::Limit(256_000)).windows(2).any(|w| w == ["--limit-rate", "256000"]));
+        assert!(!words(Net::Free).iter().any(|w| w == "--proxy" || w == "--limit-rate"));
+    }
+
+    // A stand-in that takes about a second.
+    fn slow(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        #[cfg(windows)]
+        let (name, body) = ("slow.cmd", "@echo off\r\nping -n 3 127.0.0.1 >nul\r\nexit /b 0\r\n");
+        #[cfg(not(windows))]
+        let (name, body) = ("slow.sh", "#!/bin/sh\nsleep 2\n");
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn the_count_at_once_changes_while_downloads_run() {
+        let dir = scratch("parallel");
+        let ytdlp = slow(&dir);
+        let r = Runner::new(Arc::new(|| Ok(false)));
+        r.set_tools(Some(Tools { ytdlp, ffmpeg_dir: None, deno: None }));
+        r.set_parallel(1);
+        for _ in 0..5 {
+            r.submit(job());
+        }
+        let running = || r.snapshot().iter().filter(|(_, s)| matches!(s, JobStatus::Running(_))).count();
+        let done = || r.snapshot().iter().filter(|(_, s)| matches!(s, JobStatus::Done(_))).count();
+        // Waited for, not slept for: another test's lookup may hold the downloads back for a moment.
+        let until = |what: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !what() {
+                assert!(Instant::now() < end, "{:?}", r.snapshot());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until(&|| running() == 1);
+        r.set_parallel(3);
+        until(&|| running() == 3);
+        r.set_parallel(1);
+        // The three under way end; then one alone takes the rest.
+        until(&|| done() >= 3 && running() == 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(running(), 1, "lowered, no other starts until the count fits");
+        let snap = wait_over(&r, 5);
+        assert!(snap.iter().all(|(_, s)| matches!(s, JobStatus::Done(_))), "{snap:?}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn job() -> Job {
-        Job { url: "https://example.test/v".into(), preset: seeded(false).remove(0), folder: PathBuf::from("."), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, rate: None }
+        Job { url: "https://example.test/v".into(), preset: seeded(false).remove(0), folder: PathBuf::from("."), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, link: false, aiid: false, url_tag: None, net: Net::Free }
     }
 
     fn wait_over(r: &Runner, n: usize) -> Vec<(u64, JobStatus)> {
@@ -835,6 +1167,12 @@ mod tests {
         let snap = wait_over(&r, 1);
         assert!(matches!(&snap[0].1, JobStatus::Done(Some(_))), "{:?}", snap[0].1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_soundcloud_is_kept_away_from_its_own_downloads() {
+        assert!(one_at_a_time("https://soundcloud.com/a/sets/b") && one_at_a_time("https://on.SoundCloud.com/x"));
+        assert!(!one_at_a_time("https://www.youtube.com/watch?v=x"));
     }
 
     #[test]
@@ -958,6 +1296,49 @@ mod tests {
     }
 
     #[test]
+    fn fresh_cookies_from_the_browser_extension_are_tried_first_and_their_file_is_gone_afterwards() {
+        use std::io::{Read, Write};
+        let dir = scratch("login-extension");
+        let ytdlp = fake_sign_in(&dir, "cookies-link.txt");
+        let r = Runner::new(Arc::new(|| panic!("a sign-in is not a reason to update")));
+        r.set_tools(Some(Tools { ytdlp, ffmpeg_dir: None, deno: None }));
+        r.set_parallel(1);
+        // A browser is on the list, to show the extension comes before it.
+        r.set_login(browsers(&["edge"]));
+        let file = dir.join("cookies-link.txt");
+        let link = crate::cookie_link::Link::new(file.clone());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        link.listen(listener);
+        r.set_cookie_link(link.clone());
+        let ask = move |method: &str, path: &str, body: &str| {
+            let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(conn, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}: 1\r\nContent-Length: {}\r\n\r\n{body}", crate::cookie_link::HEADER, body.len()).unwrap();
+            let mut said = String::new();
+            conn.read_to_string(&mut said).unwrap();
+            said
+        };
+        let extension = std::thread::spawn(move || {
+            assert!(ask("GET", "/wait", "").contains("200 OK"));
+            ask("POST", "/cookies", ".example.test\tTRUE\t/\tTRUE\t0\tSID\tabc\n");
+        });
+        let started = std::time::Instant::now();
+        while !link.present() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        r.submit(job());
+        let snap = wait_over(&r, 1);
+        extension.join().unwrap();
+        assert!(matches!(&snap[0].1, JobStatus::Done(Some(_))), "{snap:?}");
+        let c = calls(&dir);
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(!c[0].contains("--cookies"), "the first try is plain");
+        assert!(c[1].contains("--cookies") && c[1].contains("cookies-link.txt") && !c[1].contains("--cookies-from-browser"), "{c:?}");
+        assert!(!file.exists(), "the cookies are removed once the retry is over");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn with_the_login_switched_off_no_browser_is_touched_and_the_real_error_is_shown() {
         let dir = scratch("login-off");
         let ytdlp = fake_sign_in(&dir, "--cookies-from-browser edge");
@@ -1005,12 +1386,10 @@ mod tests {
         let words = |p: Preset, t: Option<Tags>| -> Vec<String> { build_args(&Job { preset: p, tags: t, ..job() }, &tools, None).iter().map(|s| s.to_string_lossy().into_owned()).collect() };
         let mp3 = || seeded(true).into_iter().find(|p| p.id == "audio-mp3").unwrap();
         let audio = words(mp3(), Some(tags));
-        for want in ["--embed-metadata", "--embed-thumbnail", "post_process:%(webpage_url)s:%(meta_purl)s", "post_process::(?P<webpage_url>)", r"A\: 100%% b:%(album)s", "3/12:%(meta_track)s"] {
+        for want in ["--embed-metadata", "--embed-thumbnail", "post_process::(?P<webpage_url>)", r"A\: 100%% b:%(album)s", "3/12:%(meta_track)s"] {
             assert!(audio.contains(&want.to_owned()), "{want}: {audio:?}");
         }
-        let copy = audio.iter().position(|x| x == "post_process:%(webpage_url)s:%(meta_purl)s").unwrap();
-        let clear = audio.iter().position(|x| x == "post_process::(?P<webpage_url>)").unwrap();
-        assert!(copy < clear, "the address is copied before it is emptied");
+        assert!(!audio.iter().any(|x| x.contains("meta_purl")), "the address tag is the app's own setting");
         assert!(!audio.iter().any(|x| x.contains("description")), "the site's description is yt-dlp's own business");
         let opus = seeded(true).into_iter().find(|p| p.id == "audio-opus").unwrap();
         assert!(words(opus, Some(Tags::default())).contains(&"post_process::(?P<description>)".to_owned()), "an opus keeps its comment in DESCRIPTION");
@@ -1069,7 +1448,7 @@ mod tests {
         let presets: Vec<_> = seeded(false).into_iter().chain(seeded(true)).collect();
         for id in ["video-mp4-720", "audio-mp3"] {
             let preset = presets.iter().find(|p| p.id == id).unwrap().clone();
-            r.submit(Job { url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(), preset, folder: out.clone(), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, rate: None });
+            r.submit(Job { url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(), preset, folder: out.clone(), name: crate::destination::template(crate::destination::DEFAULT_PATTERN), overwrite: Overwrite::Skip, tags: None, link: false, aiid: false, url_tag: None, net: Net::Free });
         }
         let snap = wait_over(&r, 2);
         for (_, s) in &snap {
@@ -1078,6 +1457,39 @@ mod tests {
         let names: Vec<String> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         eprintln!("{names:?}");
         assert!(names.iter().any(|n| n.ends_with(".mp4")) && names.iter().any(|n| n.ends_with(".mp3")), "{names:?}");
+        let _ = fs::remove_dir_all(out);
+    }
+
+    /// Needs what the other real download needs, and `MDLD_DENO`: a sound download starts under a very low limit, which is then lifted.
+    #[test]
+    #[ignore]
+    fn a_real_download_follows_a_limit_changed_while_it_runs() {
+        let var = |n: &str| PathBuf::from(std::env::var(n).expect(n));
+        let out = scratch("live-rate");
+        let r = Runner::new(Arc::new(|| Ok(false)));
+        r.set_tools(Some(Tools { ytdlp: var("MDLD_YTDLP"), ffmpeg_dir: Some(var("MDLD_FFMPEG_DIR")), deno: Some(var("MDLD_DENO")) }));
+        r.set_rate(Some(100 * 1024));
+        let preset = seeded(true).into_iter().find(|p| p.id == "audio-mp3").unwrap();
+        let id = r.submit(Job { url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into(), preset, folder: out.clone(), ..job() });
+        let begin = Instant::now();
+        let mut lifted = false;
+        loop {
+            let status = r.status(id).unwrap();
+            if !status.is_active() {
+                assert!(matches!(status, JobStatus::Done(Some(_))), "{status:?}");
+                break;
+            }
+            if let JobStatus::Running(p) = &status {
+                eprintln!("{:5.1}s {:?} {:?} KB/s", begin.elapsed().as_secs_f32(), p.fraction, p.speed.map(|b| b / 1024));
+            }
+            if !lifted && begin.elapsed() > Duration::from_secs(20) {
+                eprintln!("--- limit lifted");
+                r.set_rate(None);
+                lifted = true;
+            }
+            assert!(begin.elapsed() < Duration::from_secs(240));
+            std::thread::sleep(Duration::from_secs(1));
+        }
         let _ = fs::remove_dir_all(out);
     }
 
@@ -1096,24 +1508,24 @@ mod tests {
     fn a_pause_thaws_a_short_one_and_restarts_after_a_long_one() {
         const NOBODY: u32 = 4_000_000_000;
         let runner = Runner::new(Arc::new(|| Ok(false)));
-        assert!(!{ runner.pause(); runner.is_paused() }, "nothing to pause while nothing is active");
+        assert!(!{ runner.pause(false); runner.is_paused(false) }, "nothing to pause while nothing is active");
         {
             let mut s = lock(&runner.shared);
             s.status.insert(1, JobStatus::Running(Progress::default()));
             s.pids.insert(1, NOBODY);
         }
-        runner.pause();
-        assert!(runner.is_paused());
-        runner.resume_after(std::time::Duration::from_secs(3600));
-        assert!(!runner.is_paused());
+        runner.pause(false);
+        assert!(runner.is_paused(false));
+        runner.resume_after(false, std::time::Duration::from_secs(3600));
+        assert!(!runner.is_paused(false));
         {
             let s = lock(&runner.shared);
             assert!(s.thawed.contains(&1) && !s.restart.contains(&1), "a short pause thaws");
         }
         lock(&runner.shared).thawed.clear();
-        runner.pause();
+        runner.pause(false);
         std::thread::sleep(std::time::Duration::from_millis(5));
-        runner.resume_after(std::time::Duration::ZERO);
+        runner.resume_after(false, std::time::Duration::ZERO);
         let s = lock(&runner.shared);
         assert!(s.restart.contains(&1) && !s.thawed.contains(&1), "a long pause starts again");
     }
@@ -1122,9 +1534,64 @@ mod tests {
     fn stop_while_paused_clears_the_pause() {
         let runner = Runner::new(Arc::new(|| Ok(false)));
         lock(&runner.shared).status.insert(1, JobStatus::Queued);
-        runner.pause();
-        assert!(runner.is_paused());
+        runner.pause(false);
+        assert!(runner.is_paused(false));
         runner.cancel_all();
-        assert!(!runner.is_paused());
+        assert!(!runner.is_paused(false));
+    }
+
+    #[test]
+    fn each_list_has_its_own_number_at_once() {
+        let dir = scratch("places");
+        let ytdlp = slow(&dir);
+        let r = Runner::new(Arc::new(|| Ok(false)));
+        r.set_tools(Some(Tools { ytdlp, ffmpeg_dir: None, deno: None }));
+        r.set_parallel(1);
+        let sound = || Job { preset: seeded(true).remove(0), ..job() };
+        let ids = [r.submit(job()), r.submit(job()), r.submit(sound()), r.submit(sound())];
+        let running = |id: u64| matches!(r.status(id), Some(JobStatus::Running(_)));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !(running(ids[0]) && running(ids[2])) {
+            assert!(Instant::now() < end, "{:?}", r.snapshot());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!running(ids[1]) && !running(ids[3]), "one at once in each list: {:?}", r.snapshot());
+        let snap = wait_over(&r, 4);
+        assert!(snap.iter().all(|(_, s)| matches!(s, JobStatus::Done(_))), "{snap:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pause_and_stop_of_one_list_leave_the_other_alone() {
+        let dir = scratch("lists");
+        let ytdlp = slow(&dir);
+        let r = Runner::new(Arc::new(|| Ok(false)));
+        r.set_tools(Some(Tools { ytdlp, ffmpeg_dir: None, deno: None }));
+        r.set_parallel(1);
+        let sound = || Job { preset: seeded(true).remove(0), ..job() };
+        let (video, waiting) = (r.submit(job()), r.submit(job()));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !matches!(r.status(video), Some(JobStatus::Running(_))) {
+            assert!(Instant::now() < end, "{:?}", r.snapshot());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        r.pause(false);
+        assert!(r.is_paused(false) && !r.is_paused(true));
+        // The video's one place is taken by a frozen download: the sound has its own.
+        let audio = r.submit(sound());
+        while !matches!(r.status(audio), Some(JobStatus::Done(_))) {
+            assert!(Instant::now() < end, "{:?}", r.snapshot());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(r.status(waiting), Some(JobStatus::Queued)), "{:?}", r.snapshot());
+        let second = r.submit(sound());
+        r.cancel_list(false);
+        assert!(!r.is_paused(false));
+        let snap = wait_over(&r, 4);
+        let of = |id: u64| snap.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone());
+        assert_eq!(of(video), Some(JobStatus::Cancelled));
+        assert_eq!(of(waiting), Some(JobStatus::Cancelled));
+        assert!(matches!(of(second), Some(JobStatus::Done(_))), "{snap:?}");
+        let _ = fs::remove_dir_all(dir);
     }
 }

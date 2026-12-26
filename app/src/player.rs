@@ -3,8 +3,9 @@
 //! on that file; when a file ends the next finished one follows. The pane starts the picture of a video with its sound.
 
 use crate::{
-    catalog::{UisPlayer, UisPlayerLabels},
-    i18n, settings,
+    catalog::{UisPlayer, UisPlayerLabels, UisPnlSplitter},
+    i18n,
+    settings::{self, Settings},
 };
 use dioxus::prelude::*;
 use engine::{
@@ -79,8 +80,32 @@ fn neighbours(queue: &[Track], current: Option<&Track>) -> (Option<Track>, Optio
 
 /// `away`: the list shown is not the one the file belongs to. The pane is then not drawn and the file is paused, and it comes back
 /// where it was when its own list is shown again.
+/// The smallest a video's player can be dragged to, in pixels (the same as its `min-height` in app.css).
+const MIN_HEIGHT: f64 = 260.0;
+
+/// Follows the pointer while the bar under the player is held. The page reports the height the box should have; -1 ends it.
+fn drag_height(mut dragged: Signal<Option<u32>>, mut settings: Signal<Settings>, start_y: f64) {
+    spawn(async move {
+        let js = format!(
+            "const box=document.querySelector('.dl-player-video');if(!box){{dioxus.send(-1)}}else{{const y0={start_y},h0=box.offsetHeight;const mv=e=>{{e.preventDefault();dioxus.send(Math.max(0,h0+e.clientY-y0))}};const up=()=>{{window.removeEventListener('mousemove',mv);window.removeEventListener('mouseup',up);dioxus.send(-1)}};window.addEventListener('mousemove',mv);window.addEventListener('mouseup',up);}}"
+        );
+        let mut eval = document::eval(&js);
+        while let Ok(h) = eval.recv::<f64>().await {
+            if h < 0.0 {
+                break;
+            }
+            dragged.set(Some(h.max(MIN_HEIGHT) as u32));
+        }
+        let last = *dragged.peek();
+        if last.is_some() {
+            settings.write().player_height = last;
+            dragged.set(None);
+        }
+    });
+}
+
 #[component]
-pub fn PlayerPane(player: Player, queue: ReadSignal<Vec<Track>>, lang: String, away: bool) -> Element {
+pub fn PlayerPane(player: Player, queue: ReadSignal<Vec<Track>>, settings: Signal<Settings>, lang: String, away: bool) -> Element {
     let t = |key: &str| i18n::t(&lang, key);
     let Player { mut track, mut playing, mut position, channel } = player;
     let mut sound = use_signal(|| None::<Sound>);
@@ -90,6 +115,8 @@ pub fn PlayerPane(player: Player, queue: ReadSignal<Vec<Track>>, lang: String, a
     // Bumped by a seek, so the sound starts again from the new place.
     let mut seeked = use_signal(|| 0u32);
     let mut failure = use_signal(String::new);
+    // The height while the bar under the player is dragged; the settings keep it once it is let go.
+    let dragged = use_signal(|| None::<u32>);
 
     // The other list is shown: the file waits, paused, until its own list is back.
     use_effect(use_reactive!(|away| {
@@ -202,9 +229,14 @@ input: {}", t.path.display()));
         (false, false) => "dl-player",
     };
 
+    // Only a video's box has a height of its own to drag: a sound's player is as tall as what it holds.
+    let sized = !away && picture.is_some();
+    let height = if sized { dragged().or(settings.read().player_height) } else { None };
+    let theme = settings.read().theme.clone();
+
     // The box is the app's (how tall, its padding and border); what is in it is the catalog's player.
     rsx! {
-        div { class: box_class,
+        div { class: box_class, style: height.map(|h| format!("flex-basis: {h}px")),
             UisPlayer {
                 title,
                 error: failure(),
@@ -250,6 +282,16 @@ input: {}", t.path.display()));
                 on_close: move |_| {
                     playing.set(false);
                     track.set(None);
+                },
+            }
+        }
+        if sized {
+            UisPnlSplitter {
+                theme,
+                horizontal: true,
+                on_resize_start: move |e: MouseEvent| {
+                    e.prevent_default();
+                    drag_height(dragged, settings, e.client_coordinates().y);
                 },
             }
         }

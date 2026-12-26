@@ -1,4 +1,8 @@
-//! The last step of a tagged audio download: a Suno id goes into the `YAIOL_AIID` tag, and the page address into `COMMENT`.
+//! The last step of a download: a Suno id goes into the `YAIOL_AIID` tag, and the page address into `COMMENT`. Each is its own
+//! setting. With both on, the comment is replaced only after the id has been moved; with the id setting off, the address replaces
+//! whatever the comment held, an id included. The address can also go into a tag of its own (`UrlTag`), a third setting that
+//! leaves the comment alone. A format the tag library does not handle (mkv, webm...) has its comment
+//! written by ffmpeg (`remux`).
 //!
 //! A SoundCloud file made with Suno carries `made with suno; created=...; id=<uuid>` in its own `COMMENT`, and the owner's workflow keeps that
 //! id in a dedicated `YAIOL_AIID=suno:<uuid>` field instead (the comment then holds the page address, as with any other file). yt-dlp cannot do the move: it overwrites the comment
@@ -26,6 +30,39 @@ use std::path::Path;
 /// The tag's name. Never changes: the workspace's library and its tools all look for exactly this.
 const TAG: &str = "YAIOL_AIID";
 
+/// The name of the tag that holds the page address, as the user picked it. Saved in the settings by these names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum UrlTag {
+    /// The name yt-dlp writes too.
+    #[default]
+    #[serde(rename = "PURL")]
+    Purl,
+    #[serde(rename = "YAIOL_URL")]
+    YaiolUrl,
+}
+
+impl UrlTag {
+    pub const ALL: [UrlTag; 2] = [UrlTag::Purl, UrlTag::YaiolUrl];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            UrlTag::Purl => "PURL",
+            UrlTag::YaiolUrl => "YAIOL_URL",
+        }
+    }
+}
+
+/// What a finished file is to be given.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Marks<'a> {
+    /// The address that becomes the comment.
+    pub comment: Option<&'a str>,
+    /// The tag of its own and the address it holds.
+    pub url_tag: Option<(UrlTag, &'a str)>,
+    /// Copy a Suno id from the comment into `YAIOL_AIID`.
+    pub move_id: bool,
+}
+
 /// What was done to a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -33,7 +70,7 @@ pub enum Outcome {
     IdMoved(String),
     /// No Suno id: the comment is the page address.
     CommentSet,
-    /// The file already has a `YAIOL_AIID`, or is not a format handled here: left exactly as it is.
+    /// The file already has a `YAIOL_AIID`, is not a format handled here, or there was nothing to do: left exactly as it is.
     Untouched,
 }
 
@@ -64,8 +101,9 @@ trait Fields {
     fn comment_text(&self) -> Option<String>;
     fn set_comment_text(&mut self, text: &str);
     fn clear_comment(&mut self);
-    fn aiid(&self) -> Option<String>;
-    fn set_aiid(&mut self, value: &str);
+    /// A field of our own naming, whatever the case it was written in.
+    fn custom(&self, name: &str) -> Option<String>;
+    fn set_custom(&mut self, name: &str, value: &str);
 }
 
 impl Fields for Id3v2Tag {
@@ -95,21 +133,30 @@ impl Fields for Id3v2Tag {
             let _ = self.remove_user_text(&s);
         }
     }
-    fn aiid(&self) -> Option<String> {
+    fn custom(&self, name: &str) -> Option<String> {
         self.iter().find_map(|f| match f {
-            Frame::UserText(t) if t.description.eq_ignore_ascii_case(TAG) => Some(t.content.to_string()),
+            Frame::UserText(t) if t.description.eq_ignore_ascii_case(name) => Some(t.content.to_string()),
             _ => None,
         })
     }
-    fn set_aiid(&mut self, value: &str) {
-        let _ = self.remove_user_text(TAG);
+    fn set_custom(&mut self, name: &str, value: &str) {
+        let spellings: Vec<String> = self
+            .iter()
+            .filter_map(|f| match f {
+                Frame::UserText(t) if t.description.eq_ignore_ascii_case(name) => Some(t.description.to_string()),
+                _ => None,
+            })
+            .collect();
+        for s in spellings {
+            let _ = self.remove_user_text(&s);
+        }
         // UTF-16 is what ID3v2.3, which ffmpeg writes by default, can hold; v2.4 files read it all the same.
-        self.insert(Frame::UserText(ExtendedTextFrame::new(TextEncoding::UTF16, TAG.to_owned(), value.to_owned())));
+        self.insert(Frame::UserText(ExtendedTextFrame::new(TextEncoding::UTF16, name.to_owned(), value.to_owned())));
     }
 }
 
-fn freeform() -> AtomIdent<'static> {
-    AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: TAG.into() }
+fn freeform(name: &str) -> AtomIdent<'static> {
+    AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: name.to_owned().into() }
 }
 
 impl Fields for Ilst {
@@ -122,12 +169,12 @@ impl Fields for Ilst {
     fn clear_comment(&mut self) {
         self.remove_comment();
     }
-    fn aiid(&self) -> Option<String> {
-        self.get(&freeform()).and_then(|a| a.data().find_map(|d| if let AtomData::UTF8(s) = d { Some(s.clone()) } else { None }))
+    fn custom(&self, name: &str) -> Option<String> {
+        self.get(&freeform(name)).and_then(|a| a.data().find_map(|d| if let AtomData::UTF8(s) = d { Some(s.clone()) } else { None }))
     }
-    fn set_aiid(&mut self, value: &str) {
-        let _ = self.remove(&freeform());
-        self.insert(Atom::new(freeform(), AtomData::UTF8(value.to_owned())));
+    fn set_custom(&mut self, name: &str, value: &str) {
+        let _ = self.remove(&freeform(name));
+        self.insert(Atom::new(freeform(name), AtomData::UTF8(value.to_owned())));
     }
 }
 
@@ -162,12 +209,12 @@ impl Fields for VorbisComments {
         forget(self, "comment");
         forget(self, "description");
     }
-    fn aiid(&self) -> Option<String> {
-        self.items().find(|(k, _)| k.eq_ignore_ascii_case(TAG)).map(|(_, v)| v.to_owned())
+    fn custom(&self, name: &str) -> Option<String> {
+        self.items().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_owned())
     }
-    fn set_aiid(&mut self, value: &str) {
-        forget(self, TAG);
-        self.push(TAG.to_owned(), value.to_owned());
+    fn set_custom(&mut self, name: &str, value: &str) {
+        forget(self, name);
+        self.push(name.to_owned(), value.to_owned());
     }
 }
 
@@ -212,34 +259,70 @@ fn with_tags<R>(path: &Path, save: bool, edit: impl FnOnce(&mut dyn Fields) -> R
     }
 }
 
-/// Finish one downloaded audio file. `page_url` is the address of the page it came from.
+/// Does the tag library handle this file's format? The others go through `remux`.
+pub fn handles(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp3", "m4a", "mp4", "opus"].iter().any(|k| e.eq_ignore_ascii_case(k)))
+}
+
+/// Write tags into a file the tag library does not handle: ffmpeg copies every stream, untouched, into a new file in `work` (the
+/// download's working folder, so it is not seen among the user's files), which then takes the file's place.
+pub fn remux(ffmpeg: &Path, path: &Path, tags: &[(&str, &str)], work: &Path) -> Result<(), String> {
+    let name = path.file_name().ok_or("no file name")?;
+    let io = |e: std::io::Error| format!("the tags could not be written: {e}");
+    std::fs::create_dir_all(work).map_err(io)?;
+    let mut tmp_name = std::ffi::OsString::from("tags-");
+    tmp_name.push(name);
+    let tmp = work.join(tmp_name);
+    let mut command = crate::ffmpeg::command(ffmpeg);
+    command.args(["-y", "-loglevel", "error", "-i"]).arg(path).args(["-map", "0", "-c", "copy"]);
+    for (key, value) in tags {
+        command.arg("-metadata").arg(format!("{key}={value}"));
+    }
+    let out = command.arg(&tmp).output().map_err(io)?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("ffmpeg could not write the tags: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    // A rename where both are on one disk; a copy where they are not.
+    if std::fs::rename(&tmp, path).is_err() {
+        let copied = std::fs::copy(&tmp, path).map_err(io);
+        let _ = std::fs::remove_file(&tmp);
+        copied?;
+    }
+    Ok(())
+}
+
+/// Finish one downloaded file: give it its `marks`.
 ///
-/// The order is the workspace's own rule for this tag: write `YAIOL_AIID`, read it back from the file, and only then replace the comment, so
+/// The order is the workspace's own rule for the id: write `YAIOL_AIID`, read it back from the file, and only then replace the comment, so
 /// a failed write never costs the id.
-pub fn finish(path: &Path, page_url: &str) -> Result<Outcome, String> {
-    let Some((already, comment)) = with_tags(path, false, |t| (t.aiid().is_some(), t.comment_text()))? else {
+pub fn finish(path: &Path, marks: Marks) -> Result<Outcome, String> {
+    let Some((already, comment)) = with_tags(path, false, |t| (t.custom(TAG).is_some(), t.comment_text()))? else {
         return Ok(Outcome::Untouched);
     };
+    let mut outcome = Outcome::Untouched;
     // A file that already has its `YAIOL_AIID` was handled before (a download that found the file there): its comment was settled then.
-    if already {
-        return Ok(Outcome::Untouched);
-    }
-    match comment.as_deref().and_then(suno_id) {
-        Some(id) => {
+    if !already {
+        if let Some(id) = comment.as_deref().and_then(suno_id).filter(|_| marks.move_id) {
             let value = format!("suno:{id}");
-            with_tags(path, true, |t| t.set_aiid(&value))?;
-            let back = with_tags(path, false, |t| t.aiid())?.flatten();
+            with_tags(path, true, |t| t.set_custom(TAG, &value))?;
+            let back = with_tags(path, false, |t| t.custom(TAG))?.flatten();
             if back.as_deref() != Some(value.as_str()) {
                 return Err(format!("YAIOL_AIID could not be read back from the file (wrote {value}); the comment was kept"));
             }
-            with_tags(path, true, |t| t.set_comment_text(page_url))?;
-            Ok(Outcome::IdMoved(id))
+            outcome = Outcome::IdMoved(id);
         }
-        None => {
-            with_tags(path, true, |t| t.set_comment_text(page_url))?;
-            Ok(Outcome::CommentSet)
+        if let Some(url) = marks.comment {
+            with_tags(path, true, |t| t.set_comment_text(url))?;
+            if outcome == Outcome::Untouched {
+                outcome = Outcome::CommentSet;
+            }
         }
     }
+    if let Some((tag, url)) = marks.url_tag {
+        with_tags(path, true, |t| t.set_custom(tag.name(), url))?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -280,17 +363,47 @@ mod tests {
         };
         for (name, codec) in [("a.mp3", ["-c:a", "libmp3lame"]), ("a.m4a", ["-c:a", "aac"]), ("a.opus", ["-c:a", "libopus"])] {
             let f = make(name, &codec, suno);
-            assert_eq!(finish(&f, "https://example.test/p").unwrap(), Outcome::IdMoved("95319479-aaaa-4bcd-8e12-0123456789ab".to_owned()), "{name}");
-            let (aiid, comment, title) = with_tags(&f, false, |t| (t.aiid(), t.comment_text(), ())).unwrap().map(|(a, c, _)| (a, c, ())).unwrap();
+            assert_eq!(finish(&f, Marks { comment: Some("https://example.test/p"), url_tag: None, move_id: true }).unwrap(), Outcome::IdMoved("95319479-aaaa-4bcd-8e12-0123456789ab".to_owned()), "{name}");
+            let (aiid, comment, title) = with_tags(&f, false, |t| (t.custom(TAG), t.comment_text(), ())).unwrap().map(|(a, c, _)| (a, c, ())).unwrap();
             assert_eq!(aiid.as_deref(), Some("suno:95319479-aaaa-4bcd-8e12-0123456789ab"), "{name}");
             assert_eq!(comment.as_deref(), Some("https://example.test/p"), "{name}: the comment is the page address");
             let _ = title;
-            assert_eq!(finish(&f, "https://example.test/p").unwrap(), Outcome::Untouched, "{name}: a second run leaves it alone");
+            assert_eq!(finish(&f, Marks { comment: Some("https://example.test/p"), url_tag: None, move_id: true }).unwrap(), Outcome::Untouched, "{name}: a second run leaves it alone");
             let g = make(&format!("b{name}"), &codec, "just words");
-            assert_eq!(finish(&g, "https://example.test/p").unwrap(), Outcome::CommentSet, "{name}");
+            assert_eq!(finish(&g, Marks { comment: Some("https://example.test/p"), url_tag: None, move_id: true }).unwrap(), Outcome::CommentSet, "{name}");
             let comment = with_tags(&g, false, |t| t.comment_text()).unwrap().unwrap();
             assert_eq!(comment.as_deref(), Some("https://example.test/p"), "{name}");
         }
+        // The link off: the id still moves, and the comment keeps its words.
+        let kept = make("c.m4a", &["-c:a", "aac"], suno);
+        assert!(matches!(finish(&kept, Marks { comment: None, url_tag: None, move_id: true }).unwrap(), Outcome::IdMoved(_)));
+        assert_eq!(with_tags(&kept, false, |t| t.comment_text()).unwrap().unwrap().as_deref(), Some(suno));
+        // The id setting off: nothing moves, and the address replaces the comment.
+        let off = make("d.m4a", &["-c:a", "aac"], suno);
+        assert_eq!(finish(&off, Marks { comment: Some("https://example.test/p"), url_tag: None, move_id: false }).unwrap(), Outcome::CommentSet);
+        assert_eq!(with_tags(&off, false, |t| t.custom(TAG)).unwrap().unwrap(), None);
+        // The tag of its own, in every format, under either name, with the comment left alone.
+        for (name, codec) in [("e.mp3", ["-c:a", "libmp3lame"]), ("e.m4a", ["-c:a", "aac"]), ("e.opus", ["-c:a", "libopus"])] {
+            for tag in UrlTag::ALL {
+                let f = make(name, &codec, "just words");
+                let marks = Marks { comment: None, url_tag: Some((tag, "https://example.test/own")), move_id: true };
+                assert_eq!(finish(&f, marks).unwrap(), Outcome::Untouched, "{name}");
+                let (own, comment) = with_tags(&f, false, |t| (t.custom(tag.name()), t.comment_text())).unwrap().unwrap();
+                assert_eq!(own.as_deref(), Some("https://example.test/own"), "{name} {}", tag.name());
+                assert_eq!(comment.as_deref(), Some("just words"), "{name}");
+            }
+        }
+        // What the tag library does not handle gets its comment from ffmpeg, and keeps its sound.
+        let work = dir.join("work");
+        for (name, codec) in [("a.webm", ["-c:a", "libopus"]), ("a.mkv", ["-c:a", "aac"])] {
+            let f = make(name, &codec, "just words");
+            assert!(!handles(&f));
+            remux(&ffmpeg, &f, &[("comment", "https://example.test/p?v=1&t=2"), ("YAIOL_URL", "https://example.test/own")], &work).unwrap();
+            let said = crate::ffmpeg::command(&ffmpeg).arg("-i").arg(&f).output().unwrap();
+            let said = String::from_utf8_lossy(&said.stderr).into_owned();
+            assert!(said.contains("https://example.test/p?v=1&t=2") && said.contains("https://example.test/own") && said.contains("Audio:"), "{name}: {said}");
+        }
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "nothing is left in the working folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

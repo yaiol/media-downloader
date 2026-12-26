@@ -4,11 +4,11 @@
 //   the key MUST be a string literal at the call site. Add the key to locales/en.json, then
 //   translate, sort and audit every language with the i18n scripts. Never paste translations by hand.
 
+mod backup;
 mod catalog;
 mod converters;
 mod downloads;
 mod i18n;
-mod icons;
 mod links;
 mod manager;
 mod player;
@@ -18,19 +18,20 @@ mod tools;
 mod window_accent;
 mod window_menu;
 
-use catalog::{UisAppHeader, UisAppTab, UisBarWindow, UisIcoGithub, UisBtnNews, UisBtnUpdate, UisNewsLoader, UisStgView, news};
+use catalog::{UisAppHeader, UisAppTab, UisBarWindow, UisIcoBrushCleaning, UisIcoGithub, UisBtnNews, UisBtnUpdate, UisNewsLoader, UisStgView, news};
 use dioxus::prelude::*;
 use downloads::Downloads;
 use dioxus_free_icons::{
     Icon,
-    icons::ld_icons::{LdCircleHelp, LdFolder, LdFolderOpen, LdGauge, LdMusic, LdPlus, LdSettings, LdVideo, LdVolume2},
+    icons::ld_icons::{LdTag, LdCircleHelp, LdFolder, LdFolderOpen, LdGauge, LdLoader, LdMusic, LdPlug, LdPlus, LdSettings, LdUnplug, LdVideo, LdVolume2},
 };
 
-const CSS: [&str; 7] = [
+const CSS: [&str; 8] = [
     include_str!("../assets/uis-colors.css"),
     include_str!("../assets/uis-app.css"),
     include_str!("../assets/uis-bar-window.css"),
     include_str!("../assets/uis-listview.css"),
+    include_str!("../assets/uis-lvw-editor.css"),
     include_str!("../assets/uis-fld-labelled.css"),
     include_str!("../assets/uis-sld.css"),
     include_str!("../assets/app.css"),
@@ -117,6 +118,9 @@ fn main() {
                 // never offered. Dioxus keeps it in a debug build by default - which is how it reached the
                 // list on 2026-10-13 - and an app that wants a context menu draws its own.
                 .with_disable_context_menu(true)
+                // The window library's own drop handling takes FILES only and refuses everything else, so a link dragged from a
+                // browser never reached the page. Off, the page gets the ordinary drop events; the app takes no dropped file.
+                .with_disable_drag_drop_handler(true)
                 .with_window(window)
                 .with_menu(None::<dioxus::desktop::muda::Menu>),
         )
@@ -130,6 +134,8 @@ fn App() -> Element {
     let mut theme = use_signal(|| saved.theme.clone());
     let mut settings_open = use_signal(|| false);
     let mut add_clipboard = use_signal(|| 0u32);
+    // Text dropped on the window that holds a link; the view adds it and empties this.
+    let mut dropped = use_signal(String::new);
     // Which of the two lists the window shows: false = video, true = audio. A link is added to the one shown.
     let mut audio_list = use_signal(|| false);
     let mut clear_request = use_signal(|| 0u32);
@@ -141,6 +147,8 @@ fn App() -> Element {
     let mut news_on = use_signal(|| news::read_state().enabled);
     // Settings are one signal shared with the view; the programs and the downloads are followed by ONE state made here.
     let mut settings = use_signal(|| saved.clone());
+    // The link lists an import brought, for the view to take.
+    let restore = use_signal(|| Option::<Vec<links::Saved>>::None);
     let run = tools::RunState::new();
 
     // The window bar shows maximize or restore: the window says which, and says so again whenever its size
@@ -206,14 +214,24 @@ fn App() -> Element {
     let tip_add = t("tipMainAdd");
     let (tip_video, tip_audio) = (t("lblMainVideo"), t("lblWorkAudio"));
     let tip_clear = t("tipMainClear");
+    let (tip_bridge_on, tip_bridge_off, tip_bridge_checking) = (t("tipMainBridgeOn"), t("tipMainBridgeOff"), t("tipMainBridgeChecking"));
+    let bridge = (run.bridge)();
+    let tip_bridge = match bridge {
+        engine::cookie_link::Bridge::On => tip_bridge_on,
+        engine::cookie_link::Bridge::Off => tip_bridge_off,
+        engine::cookie_link::Bridge::Checking => tip_bridge_checking,
+    };
     let tip_settings = t("tipHdrSettings");
     let (tip_minimize, tip_maximize, tip_restore, tip_close) = (t("tipWinMinimize"), t("tipWinMaximize"), t("tipWinRestore"), t("tipWinClose"));
-    let lbl_news = t("lblStgGeneralNews");
     let tab_video = t("tabStgVideo");
     let tab_audio = t("tabStgAudio");
+    let tab_tags = t("tabStgTags");
     let tab_destinations = t("tabStgDestinations");
-    let tab_traffic = t("tabStgTraffic");
+    let tab_network = t("tabStgNetwork");
     let (lbl_tag, msg_tag) = (t("lblStgTag"), t("msgStgTagExplain"));
+    let (lbl_link, msg_link) = (t("lblStgLink"), t("msgStgLinkExplain"));
+    let (lbl_suno, msg_suno) = (t("lblStgSunoId"), t("msgStgSunoIdExplain"));
+    let (lbl_url_tag, msg_url_tag) = (t("lblStgUrlTag"), t("msgStgUrlTagExplain"));
     let (lbl_login, msg_login) = (t("lblStgLogin"), t("msgStgLoginExplain"));
     let (lbl_cookies, msg_cookies, btn_browse) = (t("lblStgCookies"), t("msgStgCookiesExplain"), t("btnDstBrowse"));
 
@@ -231,6 +249,16 @@ fn App() -> Element {
             style { "{css}" }
         }
         div { class: "uis-app-root",
+            // A link or an address dragged from a browser is added to the list shown, as the + button does.
+            ondrop: move |e| {
+                e.prevent_default();
+                let data = e.data_transfer();
+                let text = data.get_data("text/uri-list").filter(|s| !s.is_empty()).or_else(|| data.get_as_text()).unwrap_or_default();
+                if text.contains("http://") || text.contains("https://") {
+                    settings_open.set(false);
+                    dropped.set(text);
+                }
+            },
             // A new version (first) and the yaiol news, in one dialog; what is shown is decided inside.
             UisNewsLoader { app_id: APP_ID, app_version: APP_VERSION, lang: lang() }
             UisBarWindow {
@@ -246,7 +274,7 @@ fn App() -> Element {
                 on_maximize: move |_| dioxus::desktop::window().toggle_maximized(),
                 on_close: move |_| {
                     // Frozen downloads left behind would never run again and would hold their files: stop them with the window.
-                    if tools::RUNNER.is_paused() {
+                    if tools::RUNNER.is_paused(false) || tools::RUNNER.is_paused(true) {
                         tools::RUNNER.cancel_all();
                     }
                     dioxus::desktop::window().close();
@@ -328,7 +356,22 @@ fn App() -> Element {
                         "aria-label": "{tip_clear}",
                         disabled: !can_clear(),
                         onclick: move |_| clear_request += 1,
-                        Icon { width: 14, height: 14, icon: icons::LdBrushCleaning }
+                        UisIcoBrushCleaning {}
+                    }
+                }
+                // The state icon sits at the far end of the header, apart from the work buttons.
+                span { class: "uis-bar-spacer" }
+                // Is the browser extension that hands over fresh sign-in cookies there? Only shows the state: it has nothing to press.
+                div { class: "uis-barh-grp",
+                    span {
+                        class: if bridge == engine::cookie_link::Bridge::On { "uis-btn ico active" } else { "uis-btn ico" },
+                        title: "{tip_bridge}",
+                        "aria-label": "{tip_bridge}",
+                        match bridge {
+                            engine::cookie_link::Bridge::On => rsx! { Icon { width: 14, height: 14, icon: LdPlug } },
+                            engine::cookie_link::Bridge::Off => rsx! { Icon { width: 14, height: 14, icon: LdUnplug } },
+                            engine::cookie_link::Bridge::Checking => rsx! { Icon { width: 14, height: 14, icon: LdLoader, class: "uis-spn" } },
+                        }
                     }
                 }
             }
@@ -346,19 +389,7 @@ fn App() -> Element {
                         on_close: move |_| settings_open.set(false),
                         general_extra: Some(rsx! {
                             tools::ToolsSetting { lang: lang() }
-                            div { class: "uis-fld-labelled divider",
-                                label { class: "uis-chk-lbl",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "uis-chk-box",
-                                        checked: settings.read().tag,
-                                        onchange: move |e| settings.write().tag = e.checked(),
-                                    }
-                                    "{lbl_tag}"
-                                }
-                                p { class: "uis-hnt", "{msg_tag}" }
-                            }
-                            div { class: "uis-fld-labelled divider",
+                            div { class: "uis-fld-labelled spaced",
                                 label { class: "uis-chk-lbl",
                                     input {
                                         r#type: "checkbox",
@@ -370,9 +401,9 @@ fn App() -> Element {
                                 }
                                 p { class: "uis-hnt", "{msg_login}" }
                             }
-                            div { class: "uis-fld-labelled divider",
+                            div { class: "uis-fld-labelled spaced",
                                 label { class: "uis-fld-labelled-label", "{lbl_cookies}" }
-                                div { class: "manager-row",
+                                div { class: "uis-lvw-edit-row",
                                     input {
                                         class: "uis-txt",
                                         value: "{settings.read().cookies_file}",
@@ -395,19 +426,19 @@ fn App() -> Element {
                                 }
                                 p { class: "uis-hnt", "{msg_cookies}" }
                             }
-                            div { class: "uis-fld-labelled divider",
-                                label { class: "uis-chk-lbl",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "uis-chk-box",
-                                        checked: news_on(),
-                                        onchange: move |e| {
-                                            news::set_enabled(e.checked());
-                                            news_on.set(e.checked());
-                                        },
-                                    }
-                                    "{lbl_news}"
-                                }
+                        }),
+                        news: Some(news_on()),
+                        on_set_news: move |on| {
+                            news::set_enabled(on);
+                            news_on.set(on);
+                        },
+                        backup: Some(rsx! {
+                            backup::BackupSetting {
+                                settings,
+                                app_lang: lang,
+                                theme,
+                                restore,
+                                busy: run.statuses.read().values().any(engine::runner::JobStatus::is_active),
                             }
                         }),
                         app_tabs: vec![
@@ -422,13 +453,18 @@ fn App() -> Element {
                                 icon: rsx! { Icon { width: 14, height: 14, icon: LdVolume2 } },
                             },
                             UisAppTab {
+                                key: manager::TAGS.to_owned(),
+                                label: tab_tags.clone(),
+                                icon: rsx! { Icon { width: 14, height: 14, icon: LdTag } },
+                            },
+                            UisAppTab {
                                 key: manager::DESTINATIONS.to_owned(),
                                 label: tab_destinations.clone(),
                                 icon: rsx! { Icon { width: 14, height: 14, icon: LdFolder } },
                             },
                             UisAppTab {
-                                key: manager::TRAFFIC.to_owned(),
-                                label: tab_traffic.clone(),
+                                key: manager::BANDWIDTH.to_owned(),
+                                label: tab_network.clone(),
                                 icon: rsx! { Icon { width: 14, height: 14, icon: LdGauge } },
                             },
                         ],
@@ -439,10 +475,73 @@ fn App() -> Element {
                                 manager::PresetEditor { settings, audio: false }
                             } else if settings_tab() == manager::AUDIO {
                                 manager::PresetEditor { settings, audio: true }
+                            } else if settings_tab() == manager::TAGS {
+                                div { class: "uis-fld-labelled",
+                                    label { class: "uis-chk-lbl",
+                                        input {
+                                            r#type: "checkbox",
+                                            class: "uis-chk-box",
+                                            checked: settings.read().tag,
+                                            onchange: move |e| settings.write().tag = e.checked(),
+                                        }
+                                        "{lbl_tag}"
+                                    }
+                                    p { class: "uis-hnt", "{msg_tag}" }
+                                }
+                                div { class: "uis-fld-labelled spaced",
+                                    label { class: "uis-chk-lbl",
+                                        input {
+                                            r#type: "checkbox",
+                                            class: "uis-chk-box",
+                                            checked: settings.read().link,
+                                            onchange: move |e| settings.write().link = e.checked(),
+                                        }
+                                        "{lbl_link}"
+                                    }
+                                    p { class: "uis-hnt", "{msg_link}" }
+                                }
+                                div { class: "uis-fld-labelled spaced",
+                                    label { class: "uis-chk-lbl",
+                                        input {
+                                            r#type: "checkbox",
+                                            class: "uis-chk-box",
+                                            checked: settings.read().url_tag,
+                                            onchange: move |e| settings.write().url_tag = e.checked(),
+                                        }
+                                        "{lbl_url_tag}"
+                                    }
+                                    select {
+                                        class: "uis-ddn-std",
+                                        "aria-label": "{lbl_url_tag}",
+                                        disabled: !settings.read().url_tag,
+                                        value: settings.read().url_tag_name.name(),
+                                        onchange: move |e| {
+                                            if let Some(tag) = engine::aiid::UrlTag::ALL.into_iter().find(|t| t.name() == e.value()) {
+                                                settings.write().url_tag_name = tag;
+                                            }
+                                        },
+                                        for tag in engine::aiid::UrlTag::ALL {
+                                            option { key: "{tag.name()}", value: tag.name(), selected: settings.read().url_tag_name == tag, {tag.name()} }
+                                        }
+                                    }
+                                    p { class: "uis-hnt", "{msg_url_tag}" }
+                                }
+                                div { class: "uis-fld-labelled spaced",
+                                    label { class: "uis-chk-lbl",
+                                        input {
+                                            r#type: "checkbox",
+                                            class: "uis-chk-box",
+                                            checked: settings.read().suno_id,
+                                            onchange: move |e| settings.write().suno_id = e.checked(),
+                                        }
+                                        "{lbl_suno}"
+                                    }
+                                    p { class: "uis-hnt", "{msg_suno}" }
+                                }
                             } else if settings_tab() == manager::DESTINATIONS {
                                 manager::DestinationEditor { settings, audio: audio_list() }
-                            } else if settings_tab() == manager::TRAFFIC {
-                                manager::TrafficEditor { settings }
+                            } else if settings_tab() == manager::BANDWIDTH {
+                                manager::BandwidthEditor { settings }
                             }
                         }),
                     }
@@ -452,8 +551,10 @@ fn App() -> Element {
                     run,
                     audio_list,
                     add_clipboard,
+                    dropped,
                     clear_request,
                     can_clear,
+                    restore,
                     lang: lang(),
                     on_manage: move |tab: String| {
                         settings_tab.set(tab);
